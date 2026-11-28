@@ -118,6 +118,7 @@ ${C_BOLD}Usage:${C_RESET} srvguard [command] [options]
   ${C_CYAN}install${C_RESET} [--cron]          Install this file to $SG_BIN_PATH (+ daily report)
   ${C_CYAN}uninstall${C_RESET} [--purge]       Remove srvguard (--purge also removes config/logs)
   ${C_CYAN}version${C_RESET}                   Show version
+  ${C_CYAN}--debug${C_RESET} [command]         Trace everything to /tmp/srvguard-debug-<uid>.log (for bug reports)
 
   Environment: NO_COLOR=1 (no colours), SG_ASCII=1 (ASCII only), SG_CONFIG=<file>
   Config file: $SG_CONFIG_FILE
@@ -258,7 +259,20 @@ sg_cli() {
     esac
 }
 
+# --debug: trace every command (with file:line) to a log, to diagnose hangs.
+sg_enable_debug() {
+    local f; f="/tmp/srvguard-debug-$(id -u).log"
+    : > "$f" && chmod 600 -- "$f" || return
+    exec {SG_DEBUG_FD}>>"$f"
+    BASH_XTRACEFD=$SG_DEBUG_FD
+    PS4='+ $(date +%T.%N | cut -c1-12) ${FUNCNAME[0]:-main}:${LINENO}: '
+    printf 'srvguard %s debug log - %s\n' "$SG_VERSION" "$(date)" >&"$SG_DEBUG_FD"
+    printf ' [debug] tracing to %s\n' "$f" >&2
+    set -x
+}
+
 main() {
+    if [[ "${1:-}" == "--debug" ]]; then shift; sg_enable_debug; fi
     sg_harden_env
     ui_init
     sg_load_config
