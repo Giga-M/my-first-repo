@@ -10,7 +10,8 @@ AUD_FIXES=()
 
 # aud <PASS|WARN|FAIL|INFO|SKIP> "title" ["detail"] ["fix command / advice"]
 aud() {
-    local r="$1" t="$2" d="${3:-}" fix="${4:-}" line
+    local r="$1" t d fix="${4:-}" line
+    t=$(sg_cleanstr "$2"); d=$(sg_cleanstr "${3:-}")   # findings may contain attacker-chosen names
     case "$r" in
         PASS) AUD_PASS=$((AUD_PASS+1)); line="$(ui_ok "$t")" ;;
         WARN) AUD_WARN=$((AUD_WARN+1)); line="$(ui_warn "$t")" ;;
@@ -68,7 +69,16 @@ audit_ssh() {
     v=$(ssh_eff permitemptypasswords)
     [[ "${v:-no}" == "no" ]] && aud PASS "Empty passwords not permitted" || aud FAIL "PermitEmptyPasswords is enabled" "" "Set PermitEmptyPasswords no"
     v=$(ssh_eff maxauthtries); v=${v:-6}
-    if valid_int "$v" && (( v <= 4 )); then aud PASS "MaxAuthTries $v"; else aud WARN "MaxAuthTries is $v (recommended <= 4)" "" "Set MaxAuthTries 3"; fi
+    if valid_int "$v" && (( v <= 4 )); then aud PASS "MaxAuthTries $v"; else aud WARN "MaxAuthTries is $v (recommended <= 4)" "" "Set MaxAuthTries 4"; fi
+    v=$(ssh_eff permituserenvironment)
+    [[ "${v:-no}" == "no" ]] && aud PASS "PermitUserEnvironment disabled" || aud FAIL "PermitUserEnvironment is enabled (users can inject LD_PRELOAD etc.)" "" "Set PermitUserEnvironment no"
+    local f wf=''
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [[ -e "$f" ]] || continue
+        if [[ "$(stat -c %u -- "$f")" != 0 ]] || (( 8#$(stat -c %a -- "$f") & 8#022 )); then wf+="$f "; fi
+    done
+    [[ -z "$wf" ]] && aud PASS "sshd config files are root-owned and not writable by others" ||
+        aud FAIL "sshd config writable by non-root: $wf" "" "chown root:root <file>; chmod 644 <file>"
     v=$(ssh_eff x11forwarding)
     [[ "${v:-no}" == "no" ]] && aud PASS "X11 forwarding disabled" || aud WARN "X11 forwarding enabled" "" "Set X11Forwarding no"
     v=$(ssh_eff logingracetime); v=${v:-120}
@@ -94,6 +104,23 @@ audit_firewall() {
         aud PASS "iptables input filtering present"
     else
         aud FAIL "No active host firewall detected" "" "Network & Firewall > Set up UFW (keeps SSH open)"
+    fi
+    # IPv6: a firewall that only filters IPv4 leaves every service open on IPv6.
+    if [[ "$(sysctl_get net.ipv6.conf.all.disable_ipv6)" == 0 ]] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+        if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active' && grep -qsE '^IPV6=no' /etc/default/ufw; then
+            aud FAIL "Server has public IPv6 but UFW does not filter IPv6 (IPV6=no)" "" "Set IPV6=yes in /etc/default/ufw, then: ufw reload"
+        else
+            aud PASS "IPv6 is covered by the firewall configuration"
+        fi
+    fi
+    # Docker publishes ports through its own iptables chains, BEFORE ufw rules.
+    if has_cmd docker && docker info >/dev/null 2>&1; then
+        local pub; pub=$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|:::):[0-9]+' | awk '{print $1}' | tr '\n' ' ')
+        if [[ -n "$pub" ]]; then
+            aud WARN "Docker containers publish ports on all interfaces, bypassing UFW: $pub" "" "Publish as 127.0.0.1:PORT:PORT, or filter in the DOCKER-USER chain"
+        else
+            aud PASS "No Docker ports published on all interfaces"
+        fi
     fi
 }
 
@@ -137,6 +164,13 @@ audit_updates() {
     if [[ "$st" == "install ok installed" ]]; then
         if grep -qsE 'Unattended-Upgrade\s+"1"' /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/*auto-upgrades 2>/dev/null; then
             aud PASS "Automatic security updates enabled"
+            local stamp age
+            stamp=$(ls -1t /var/lib/apt/periodic/unattended-upgrades-stamp /var/log/unattended-upgrades/unattended-upgrades.log 2>/dev/null | head -n1)
+            if [[ -n "$stamp" ]]; then
+                age=$(( ($(date +%s) - $(stat -c %Y -- "$stamp")) / 86400 ))
+                if (( age > 3 )); then aud WARN "Automatic updates last ran $age days ago (stalled?)" "" "Check: systemctl status apt-daily-upgrade.timer; journalctl -u apt-daily-upgrade"
+                else aud PASS "Automatic updates ran within the last $(( age + 1 )) day(s)"; fi
+            fi
         else
             aud WARN "unattended-upgrades installed but not enabled" "" "Updates > Configure automatic security updates"
         fi
@@ -399,27 +433,51 @@ security_harden_ssh() {
     fi
     valid_username "$admin" && id "$admin" >/dev/null 2>&1 || { ui_fail "User '$admin' does not exist"; return; }
     local ahome; ahome=$(getent passwd "$admin" | cut -d: -f6)
-    [[ -s "$ahome/.ssh/authorized_keys" ]] && nkeys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$ahome/.ssh/authorized_keys")
-    local is_sudo=0; id -nG "$admin" | grep -qwE 'sudo|admin|wheel' && is_sudo=1
-    ui_kv "Admin user" "$admin (sudo: $([[ $is_sudo == 1 ]] && echo yes || echo NO), ssh keys: $nkeys)"
+    # --- lock-out pre-flight: can this admin really log in AND become root? ---
+    # (keys are read with the admin's own privileges: never follow user symlinks as root)
+    nkeys=$(usr_as "$admin" cat -- "$ahome/.ssh/authorized_keys" 2>/dev/null | grep -cE '^[^#]*(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-)')
+    local pwst pw_set=0 locked=0 sudo_rules nopw=0 can_sudo=0 sudo_ok=0
+    pwst=$(passwd -S -- "$admin" 2>/dev/null | awk '{print $2}')
+    [[ "$pwst" == P ]] && pw_set=1
+    [[ "$pwst" == L ]] && locked=1
+    local exp; exp=$(getent shadow "$admin" | cut -d: -f8)
+    if valid_int "${exp:-x}" && (( exp > 0 && exp <= $(date +%s) / 86400 )); then locked=1; fi
+    sudo_rules=$(sudo -n -l -U "$admin" 2>/dev/null | sed -n '/may run the following/,$p')
+    grep -qE '\((ALL|root)' <<<"$sudo_rules" && can_sudo=1
+    grep -q 'NOPASSWD' <<<"$sudo_rules" && nopw=1
+    (( can_sudo && (pw_set || nopw) )) && sudo_ok=1
+    local allowed=1 au; au=$(ssh_eff allowusers)
+    if [[ -n "$au" ]]; then SSHD_T=''; grep -qwiE "^allowusers ($admin|$admin@.*)$" <<<"$(sshd -T 2>/dev/null)" || allowed=0; fi
 
-    if (( is_sudo )); then
+    ui_kv "Admin user" "$admin"
+    ui_kv "  SSH keys" "$nkeys"
+    ui_kv "  Password" "$( ((pw_set)) && echo set || echo 'NOT set')"
+    ui_kv "  sudo" "$( ((sudo_ok)) && echo "works$( ((nopw)) && echo ' (NOPASSWD)')" || { ((can_sudo)) && echo 'rule exists but no password to authenticate' || echo NO; })"
+    (( locked )) && { ui_fail "Account '$admin' is locked/expired - fix that first (Users > Unlock)."; return 1; }
+    (( allowed )) || ui_warn "AllowUsers does not include '$admin'."
+
+    local can_login=0
+    (( allowed && (nkeys > 0 || pw_set) )) && can_login=1
+    if (( sudo_ok && can_login )); then
         pr=no
     else
-        ui_warn "'$admin' is not in the sudo group: keeping root key login (prohibit-password)."
         pr=prohibit-password
+        ui_warn "Keeping root key login (prohibit-password): '$admin' could not reliably log in AND use sudo."
+        (( nkeys == 0 )) && ui_hint "Add an SSH key: Users > Add SSH key to a user"
+        (( sudo_ok )) || ui_hint "Give sudo rights + a password: usermod -aG sudo $admin && passwd $admin"
     fi
     lines+=("PermitRootLogin $pr")
-    if (( nkeys > 0 )); then
+    if (( nkeys > 0 && allowed )); then
         if ui_confirm "Disable password logins (keys only)? Recommended"; then pa=no; else pa=yes; fi
     else
-        ui_warn "No SSH keys for '$admin': password login stays enabled to avoid lock-out."
+        ui_warn "No usable SSH key for '$admin': password login stays enabled to avoid lock-out."
         ui_hint "Add a key first: Users > Add SSH key, then re-run this wizard."
         pa=yes
     fi
     lines+=("PasswordAuthentication $pa")
     [[ "$pa" == no ]] && lines+=("KbdInteractiveAuthentication no")
-    lines+=("PermitEmptyPasswords no" "MaxAuthTries 3" "LoginGraceTime 30" "X11Forwarding no"
+    # MaxAuthTries 4: low enough for brute force, high enough for agents holding several keys
+    lines+=("PermitEmptyPasswords no" "MaxAuthTries 4" "LoginGraceTime 30" "X11Forwarding no"
             "ClientAliveInterval 300" "ClientAliveCountMax 2" "AllowAgentForwarding no")
 
     ui_section "Preview"
@@ -525,10 +583,10 @@ integrity_check() {
     removed=$(comm -23 <(cut -c67- "$d/baseline.sha256" | sort) <(cut -c67- "$cur" | sort))
     meta=$(diff <(cat "$d/baseline.meta") <(integrity_meta) 2>/dev/null | grep '^>' | cut -c3- | head -n 30)
     rm -f -- "$cur"
-    if [[ -n "$changed" ]]; then rc=2; ui_fail "Modified files ($(grep -c . <<<"$changed")):"; sed 's/^/     /' <<<"$changed" | head -n 50; fi
-    if [[ -n "$added"   ]]; then rc=2; ui_warn "New files ($(grep -c . <<<"$added")):";     sed 's/^/     /' <<<"$added" | head -n 50; fi
-    if [[ -n "$removed" ]]; then rc=2; ui_warn "Removed files ($(grep -c . <<<"$removed")):"; sed 's/^/     /' <<<"$removed" | head -n 50; fi
-    if [[ -n "$meta"    ]]; then rc=2; ui_warn "Permission/ownership changes (mode uid gid path):"; sed 's/^/     /' <<<"$meta"; fi
+    if [[ -n "$changed" ]]; then rc=2; ui_fail "Modified files ($(grep -c . <<<"$changed")):"; sed 's/^/     /' <<<"$changed" | head -n 50 | sg_clean; fi
+    if [[ -n "$added"   ]]; then rc=2; ui_warn "New files ($(grep -c . <<<"$added")):";     sed 's/^/     /' <<<"$added" | head -n 50 | sg_clean; fi
+    if [[ -n "$removed" ]]; then rc=2; ui_warn "Removed files ($(grep -c . <<<"$removed")):"; sed 's/^/     /' <<<"$removed" | head -n 50 | sg_clean; fi
+    if [[ -n "$meta"    ]]; then rc=2; ui_warn "Permission/ownership changes (mode uid gid path):"; sed 's/^/     /' <<<"$meta" | sg_clean; fi
     if (( rc == 0 )); then ui_ok "No changes since baseline"
     else ui_hint "After legitimate changes (e.g. apt upgrade) re-create the baseline."
          ui_hint "Package files can be verified with: dpkg --verify"; fi

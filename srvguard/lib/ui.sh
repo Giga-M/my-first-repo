@@ -16,7 +16,7 @@ ui_init() {
         C_WHITE=$'\e[97m' C_GRAY=$'\e[90m'  C_INV=$'\e[7m'
     fi
 
-    local cs="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    local cs="${SG_LOCALE_ORIG-${LC_ALL:-${LC_CTYPE:-${LANG:-}}}}"
     if [[ "${SG_ASCII:-0}" != "1" && "$cs" =~ [Uu][Tt][Ff]-?8 ]]; then
         S_OK='✔' S_WARN='⚠' S_FAIL='✘' S_INFO='ℹ' S_ARROW='›' S_DOT='·'
         B_H='─' B_V='│' B_TL='╭' B_TR='╮' B_BL='╰' B_BR='╯'
@@ -55,7 +55,7 @@ ui_vlen() {
     printf '%s' "${#s}"
 }
 
-ui_strip() { sed 's/\x1b\[[0-9;]*m//g'; }
+ui_strip() { sed 's/\x1b\[[0-9;]*m//g' | sg_clean; }
 
 ui_clear() {
     if [[ -t 1 && "${SG_NO_CLEAR:-0}" != "1" ]]; then printf '\e[H\e[2J'; fi
@@ -134,7 +134,7 @@ ui_meter() {
 # Render tab-separated stdin as an aligned table. First line = header.
 # Pure awk (no dependency on `column`); ANSI codes are ignored for widths.
 ui_table() {
-    awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
+    sg_clean | awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
         function vlen(s) { gsub(/\033\[[0-9;]*m/, "", s); gsub(/[\200-\277]/, "", s); return length(s) }
         { rows[NR] = $0; if (NF > nf) nf = NF
           for (i = 1; i <= NF; i++) { l = vlen($i); if (l > w[i]) w[i] = l } }

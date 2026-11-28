@@ -25,7 +25,21 @@ has_systemd(){ [[ -d /run/systemd/system ]] && has_cmd systemctl; }
 sg_harden_env() {
     # Fixed PATH so a hostile $PATH cannot hijack commands run as root.
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    # Variables that can inject code into the programs we run.
+    unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP \
+          PERL5LIB PERL5OPT PERLLIB RUBYOPT RUBYLIB NODE_OPTIONS LOCALDOMAIN HOSTALIASES RES_OPTIONS \
+          LESSOPEN LESSCLOSE LESSKEY EDITOR VISUAL PROMPT_COMMAND
+    # Pagers must never offer a shell escape (matters when sudo is restricted).
+    export PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat LESSSECURE=1 SYSTEMD_LESS=FRXMK
+    # Predictable, locale-independent parsing and regex ranges ([a-z] etc).
+    SG_LOCALE_ORIG="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [[ -d /usr/lib/locale/C.utf8 || -d /usr/lib/locale/C.UTF-8 ]]; then export LC_ALL=C.UTF-8; else export LC_ALL=C; fi
     export LC_NUMERIC=C
+    if sg_is_root; then
+        export TMPDIR=/tmp
+        # Test hooks are honoured only for non-root users or in explicit dev mode.
+        if [[ "${SG_DEV:-0}" != "1" ]]; then unset SG_LOG_DIR_OVERRIDE SG_STATE_DIR_OVERRIDE SG_AUTH_LOG; fi
+    fi
     umask 022   # our own files are created with explicit private modes
     unset IFS CDPATH ENV BASH_ENV GLOBIGNORE
     IFS=$' \t\n'
@@ -61,8 +75,10 @@ sg_load_config() {
     [[ -f "$file" && -r "$file" ]] || return 0
     owner=$(stat -c %u -- "$file" 2>/dev/null) || return 0
     perm=$(stat -c %a -- "$file" 2>/dev/null) || return 0
-    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )); then
-        ui_warn "Ignoring insecure config $file (must be owned by root and not group/world-writable)"
+    local dperm downer; dperm=$(stat -c %a -- "$(dirname -- "$file")"); downer=$(stat -c %u -- "$(dirname -- "$file")")
+    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )) || [[ -L "$file" ]] ||
+       { [[ "$downer" != "0" && "$downer" != "${EUID}" ]] || (( 8#$dperm & 8#022 )); }; then
+        ui_warn "Ignoring insecure config $file (file and its directory must be owned by root and not group/world-writable)"
         return 0
     fi
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -91,18 +107,20 @@ sg_load_config() {
 # --- Self integrity: refuse to run as root from insecure files -------------
 sg_self_check() {
     sg_is_root || return 0
-    local f bad=0 perm owner fix="run install.sh to fix"
-    (( ${SG_BUNDLED:-0} )) && fix="run: sudo $SG_SELF install"
+    # Code that a non-root user can modify must never run as root: they could
+    # edit it (even while it runs, bash reads scripts incrementally).
+    local f bad=0 perm owner fix="run install.sh"
+    (( ${SG_BUNDLED:-0} )) && fix="run: sudo bash $SG_SELF install"
     while IFS= read -r -d '' f; do
         owner=$(stat -c %u -- "$f"); perm=$(stat -c %a -- "$f")
         if (( 8#$perm & 8#002 )); then
             ui_err "SECURITY: $f is world-writable. Refusing to run as root (fix: chmod go-w $f)."
             bad=2
         elif [[ "$owner" != "0" ]] || (( 8#$perm & 8#020 )); then
-            [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable ($fix)."
-            (( bad == 0 )) && bad=1
+            if [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]]; then :
+            else ui_err "SECURITY: $f is not root-owned or is group-writable. Refusing to run as root ($fix)."; bad=2; fi
         fi
-    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF"
+    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF" "$(dirname -- "$SG_SELF")"
              else find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null; fi)
     (( bad == 2 )) && exit 1
     return 0
@@ -196,6 +214,10 @@ valid_unit()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; }
 valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
 valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$ && "$1" != *..* ]] || valid_ip "$1"; }
 valid_pattern()  { [[ -n "$1" && ${#1} -le 256 && "$1" != *$'\n'* ]]; }
+# Split user input into words WITHOUT pathname expansion ("*" stays "*").
+# usage: sg_words arrayname "$input"
+sg_words() { IFS=$' \t' read -r -a "$1" <<<"$2"; }
+
 valid_jail()     { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; }
 
 # Validate a directory path supplied by the user; prints canonical path.
@@ -208,6 +230,16 @@ valid_dir() {
     printf '%s' "$real"
 }
 
+# --- Untrusted text ------------------------------------------------------------
+# Log lines, file names, process arguments and file contents can contain
+# terminal control sequences (title/clipboard changes, fake output...).
+# Replace every control character except TAB and LF before display.
+sg_clean() {
+    if has_cmd stdbuf; then LC_ALL=C stdbuf -oL tr '\000-\010\013-\037\177' '?'
+    else LC_ALL=C tr '\000-\010\013-\037\177' '?'; fi
+}
+sg_cleanstr() { printf '%s' "$1" | LC_ALL=C tr '\000-\010\012-\037\177' '?'; }
+
 # --- Formatting ------------------------------------------------------------
 human_bytes() {
     if has_cmd numfmt; then numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1"
@@ -215,8 +247,16 @@ human_bytes() {
 }
 
 # The IP of the SSH client running this session (used for anti-lockout).
+# sudo strips SSH_CONNECTION, so also look at the login session's ancestors.
 sg_my_ip() {
-    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}" pid=$$ i
+    if [[ -z "$c" ]] && sg_is_root; then
+        for (( i = 0; i < 12 && pid > 1; i++ )); do
+            c=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p')
+            [[ -n "$c" ]] && break
+            pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null) || break
+        done
+    fi
     [[ -z "$c" ]] && c=$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')
     c="${c%% *}"
     valid_ip "$c" && printf '%s' "$c"

@@ -92,7 +92,7 @@ f2b_check_ip() {
         fi
     done
     (( found )) || ui_ok "$UI_INPUT is not banned"
-    [[ -r /var/log/fail2ban.log ]] && { ui_section "History"; grep -F -- " $UI_INPUT" /var/log/fail2ban.log | tail -n 10 | sed 's/^/  /'; }
+    [[ -r /var/log/fail2ban.log ]] && { ui_section "History"; grep -F -- " $UI_INPUT" /var/log/fail2ban.log | tail -n 10 | sg_clean | sed 's/^/  /'; }
 }
 
 f2b_activity() {
@@ -100,7 +100,7 @@ f2b_activity() {
     sg_need_root || return
     [[ -r "$log" ]] || { ui_info "No $log"; return; }
     ui_section "Recent fail2ban actions"
-    grep -E 'NOTICE +\[[^]]+\] +(Restore )?(Ban|Unban) ' "$log" | tail -n 30 | awk '{
+    grep -E 'NOTICE +\[[^]]+\] +(Restore )?(Ban|Unban) ' "$log" | tail -n 30 | sg_clean | awk '{
         jail=""; act=""; for(i=3;i<=NF;i++) if ($i ~ /^\[.+\]$/) { jail=$i; act=$(i+1); break }
         printf "  %s %s  %-8s %-12s %s\n", $1, substr($2,1,8), act, jail, $NF }' |
         sed -e "s/ Ban /${C_RED} Ban ${C_RESET}/" -e "s/ Unban /${C_GREEN} Unban ${C_RESET}/"
@@ -129,7 +129,8 @@ f2b_install() {
     ui_prompt "Max failures before ban" "5"; maxretry="$UI_INPUT"
     valid_int "$maxretry" && (( maxretry >= 2 && maxretry <= 20 )) || maxretry=5
     ui_prompt "Extra IPs/CIDRs to never ban (space separated, optional)" ""
-    local x; for x in $UI_INPUT; do valid_cidr "$x" && ignore+=" $x" || ui_warn "Skipping invalid entry: $x"; done
+    local x words=(); sg_words words "$UI_INPUT"
+    for x in "${words[@]}"; do valid_cidr "$x" && ignore+=" $x" || ui_warn "Skipping invalid entry: $x"; done
 
     local conf
     conf=$(cat <<EOF

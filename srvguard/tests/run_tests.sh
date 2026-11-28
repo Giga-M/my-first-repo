@@ -38,6 +38,7 @@ fi
 section "Load libraries"
 # shellcheck source=/dev/null
 source "$SG"
+trap 'rm -rf -- "$TMPD"' EXIT   # sourcing srvguard replaced our cleanup trap
 sg_harden_env; ui_init; sg_init_dirs
 check "state dir created" test -d "$SG_STATE_DIR"
 eq "state dir mode 700" "$(stat -c %a "$SG_STATE_DIR")" "700"
@@ -121,6 +122,28 @@ eq "escape/shell chars sanitised" "$(cut -f3 "$SSH_PARSED")" "??31mx??id?"
 ssh_reset; unset SG_AUTH_LOG
 
 # ---------------------------------------------------------------------------
+section "Hardening regressions"
+# user input with '*' must not be glob-expanded into file names
+( cd /etc && sg_words _w '* nginx' && [[ "${_w[0]}" == '*' && ${#_w[@]} == 2 ]] ) && ok "no glob expansion of user input" || bad "glob expansion of user input"
+# terminal escape sequences from untrusted data are neutralised
+eq "sg_clean strips ESC/BEL"    "$(printf 'a\e]0;x\ab\n' | sg_clean)" "a?]0;x?b"
+eq "sg_cleanstr strips newline" "$(sg_cleanstr $'a\nb\e')" "a?b?"
+eq "ui_table strips ESC"        "$(printf 'H\n\e[2Jx\n' | ui_table | tail -n1 | grep -c $'\e\\[2J')" "0"
+touch "$TMPD/"$'evil\e]0;T\a.txt'
+"$SG" find 'evil*' "$TMPD" > "$TMPD/f.out"
+check_not "CLI find output has no raw ESC" grep -q $'\e' "$TMPD/f.out"
+# exported shell functions must not hijack commands
+out=$(env 'BASH_FUNC_grep%%=() { echo HIJACKED; }' "$SG" find passwd /etc 2>&1)
+[[ "$out" != *HIJACKED* && "$out" == *"/etc/passwd"* ]] && ok "exported functions cannot hijack commands" || bad "exported function hijack" "$out"
+# code-injection environment variables are removed
+check "LD_PRELOAD/PYTHONPATH/LESSOPEN cleared" bash -c "export LD_PRELOAD=/x.so PYTHONPATH=/x LESSOPEN='|/x %s'; source '$SG'; sg_harden_env; [[ -z \${LD_PRELOAD:-}\${PYTHONPATH:-}\${LESSOPEN:-} && \$LESSSECURE == 1 && \$PAGER == cat ]]"
+# config inside a group/world-writable directory is ignored
+mkdir -m 777 "$TMPD/wwdir"; printf 'WARN_PCT=11\n' > "$TMPD/wwdir/c.conf"; chmod 644 "$TMPD/wwdir/c.conf"
+SG_WARN_PCT=80; SG_CONFIG_FILE="$TMPD/wwdir/c.conf" sg_load_config >/dev/null 2>&1
+eq "config in world-writable dir ignored" "$SG_WARN_PCT" "80"
+SG_WARN_PCT=80
+
+# ---------------------------------------------------------------------------
 section "UI helpers"
 tbl=$(printf 'A\tBB\n1\t2\nlong-value\t3\n' | ui_table)
 eq "table aligned col 2" "$(sed -n 3p <<<"$tbl" | awk '{print index($0,"2")}')" "$(sed -n 4p <<<"$tbl" | awk '{print index($0,"3")}')"
@@ -196,6 +219,32 @@ if [[ $EUID -eq 0 ]]; then
     bk=$(ls -1t "$SG_BACKUP_DIR"/etc-*.tar.gz 2>/dev/null | head -n1)
     [[ -n "$bk" ]] && tar tzf "$bk" > "$TMPD/bk.list" && grep -q '^etc/passwd$' "$TMPD/bk.list" && ok "/etc backup created & readable" || bad "/etc backup" "$out"
     [[ -n "$bk" ]] && eq "backup mode 600" "$(stat -c %a "$bk")" "600"
+    # symlink attack on key installation (CVE-class: root writes through user symlink)
+    tu=sgtest$$
+    if useradd -m -s /bin/bash "$tu" 2>/dev/null; then
+        tk="$TMPD/tk"; ssh-keygen -q -t ed25519 -N '' -f "$tk" </dev/null >/dev/null
+        echo rootsecret > "$TMPD/victim"; chmod 600 "$TMPD/victim"
+        runuser -u "$tu" -- sh -c "mkdir -m700 ~/.ssh && ln -s '$TMPD/victim' ~/.ssh/authorized_keys"
+        usr_install_key "$tu" "$(cat "$tk.pub")" >/dev/null 2>&1
+        eq "symlinked authorized_keys refused (victim untouched)" "$(cat "$TMPD/victim")" "rootsecret"
+        eq "victim ownership unchanged" "$(stat -c %U "$TMPD/victim")" "root"
+        runuser -u "$tu" -- sh -c 'rm ~/.ssh/authorized_keys'
+        usr_install_key "$tu" "$(cat "$tk.pub")" >/dev/null 2>&1
+        eq "normal key install works" "$(stat -c '%U %a' "/home/$tu/.ssh/authorized_keys")" "$tu 600"
+        check_not "invalid key rejected" usr_install_key "$tu" "ssh-ed25519 notakey"
+        check_not "private key rejected" usr_valid_pubkey "-----BEGIN OPENSSH PRIVATE KEY-----"
+        userdel -r "$tu" >/dev/null 2>&1
+    else
+        printf '  SKIP key-install tests (useradd failed)\n'
+    fi
+    # root refuses code owned by a non-root user
+    if [[ -n "${SG_BIN:-}" ]]; then
+        cp "$SG" "$TMPD/sguser"; chown nobody "$TMPD/sguser"; chmod 755 "$TMPD/sguser"
+        out=$(SG_DEV=0 bash "$TMPD/sguser" version 2>&1); rc=$?
+        [[ $rc -ne 0 && "$out" == *"not root-owned"* ]] && ok "refuses non-root-owned code as root" || bad "refuses non-root-owned code" "$out"
+    fi
+    # test hooks are ignored for root outside dev mode
+    check "root ignores SG_AUTH_LOG override" bash -c "export SG_AUTH_LOG=/etc/shadow; source '$SG'; SG_DEV=0 sg_harden_env; [[ -z \${SG_AUTH_LOG:-} ]]"
     # self-check refuses world-writable code when root
     if [[ -n "${SG_BIN:-}" ]]; then
         cp "$SG" "$TMPD/sgcopy"; chmod 777 "$TMPD/sgcopy"; out=$(SG_DEV=0 "$TMPD/sgcopy" version 2>&1); rc=$?

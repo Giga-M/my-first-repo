@@ -42,7 +42,7 @@ svc_list_failed() {
     { printf 'UNIT\tLOAD\tACTIVE\tSUB\n'; awk '{printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}' <<<"$f"; } | ui_table
     if sg_is_root && ui_confirm "Show last log lines for each failed unit?"; then
         local u; for u in $(awk '{print $1}' <<<"$f"); do
-            ui_section "$u"; journalctl -u "$u" -n 8 --no-pager -q 2>/dev/null | sed 's/^/  /'
+            ui_section "$u"; journalctl -u "$u" -n 8 --no-pager -q 2>/dev/null | sg_clean | sed 's/^/  /'
         done
     fi
     if sg_is_root && ui_confirm "Reset failed state (systemctl reset-failed)?"; then
@@ -59,14 +59,14 @@ svc_enabled() {
 svc_status() {
     svc_need || return
     svc_ask_unit || return
-    systemctl status --no-pager -n 15 -- "$SVC_UNIT" 2>&1 | sed 's/^/  /'
+    systemctl status --no-pager -n 15 -- "$SVC_UNIT" 2>&1 | sg_clean | sed 's/^/  /'
 }
 
 svc_logs() {
     svc_need || return
     svc_ask_unit || return
     ui_prompt "Lines" 50; valid_int "$UI_INPUT" || UI_INPUT=50
-    journalctl -u "$SVC_UNIT" -n "$UI_INPUT" --no-pager -q 2>&1 | ui_page
+    journalctl -u "$SVC_UNIT" -n "$UI_INPUT" --no-pager -q 2>&1 | sg_clean | ui_page
 }
 
 svc_action() {
@@ -94,7 +94,7 @@ svc_action() {
         ui_ok "systemctl $act $u: done"; sg_audit "systemctl $act $u"
     else
         ui_fail "systemctl $act $u failed"
-        journalctl -u "$u" -n 10 --no-pager -q 2>/dev/null | sed 's/^/   /'
+        journalctl -u "$u" -n 10 --no-pager -q 2>/dev/null | sg_clean | sed 's/^/   /'
     fi
     ui_kv "Now" "$(systemctl is-active -- "$u" 2>/dev/null)"
 }

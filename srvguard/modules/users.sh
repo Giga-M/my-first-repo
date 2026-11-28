@@ -43,39 +43,69 @@ usr_ask() {
 usr_keys() {
     usr_ask || return
     local home f; home=$(getent passwd "$USR_NAME" | cut -d: -f6); f="$home/.ssh/authorized_keys"
-    if [[ ! -r "$f" ]]; then ui_info "No readable $f"; return; fi
+    [[ -L "$f" || -L "$home/.ssh" ]] && ui_warn "SECURITY: $f (or ~/.ssh) is a symlink"
+    if ! usr_as "$USR_NAME" test -r "$f" 2>/dev/null; then ui_info "No readable $f"; return; fi
     ui_section "Authorized keys for $USR_NAME"
     local n=0 line fp
     while IFS= read -r line; do
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
         n=$((n+1))
         fp=$(ssh-keygen -lf /dev/stdin <<<"$line" 2>/dev/null) || fp="(unparseable entry)"
-        printf '  %s%2d)%s %s\n' "$C_CYAN" "$n" "$C_RESET" "$fp"
-        [[ "$line" == *'command="'* || "$line" == *'from="'* ]] && printf '      %soptions: %s%s\n' "$C_GRAY" "${line%% ssh-*}" "$C_RESET"
-    done < "$f"
+        printf '  %s%2d)%s %s\n' "$C_CYAN" "$n" "$C_RESET" "$(sg_cleanstr "$fp")"
+        [[ "$line" == *'command="'* || "$line" == *'from="'* ]] && printf '      %soptions: %s%s\n' "$C_GRAY" "$(sg_cleanstr "${line%% ssh-*}")" "$C_RESET"
+    done < <(usr_as "$USR_NAME" cat -- "$f" 2>/dev/null)
     (( n == 0 )) && ui_info "File is empty"
     ui_kv "Permissions" "$(stat -c '%a %U:%G' -- "$home/.ssh") (.ssh)  $(stat -c '%a %U:%G' -- "$f") (authorized_keys)"
+}
+
+# Validate an OpenSSH public key. Echoes its fingerprint on success.
+usr_valid_pubkey() {
+    local key="$1"
+    [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+(\ [^[:cntrl:]]*)?$ ]] || return 1
+    [[ "$key" == *PRIVATE* ]] && return 1
+    ssh-keygen -lf /dev/stdin <<<"$key" 2>/dev/null
+}
+
+# Run a command as another user (never write into user-owned paths as root:
+# a symlink planted by the user could redirect the write to /etc/shadow etc.)
+usr_as() {
+    local u="$1"; shift
+    if has_cmd runuser; then runuser -u "$u" -- "$@"
+    elif has_cmd setpriv; then setpriv --reuid="$u" --regid="$(id -g -- "$u")" --init-groups -- "$@"
+    else ui_fail "runuser/setpriv not available"; return 1; fi
+}
+
+# usr_install_key <user> <key>   - safe against symlink/ownership attacks
+usr_install_key() {
+    local u="$1" key="$2" home fp
+    fp=$(usr_valid_pubkey "$key") || { ui_fail "That is not a valid OpenSSH PUBLIC key"; return 1; }
+    home=$(getent passwd "$u" | cut -d: -f6)
+    [[ -n "$home" && -d "$home" ]] || { ui_fail "Home directory of $u not found"; return 1; }
+    local p
+    for p in "$home/.ssh" "$home/.ssh/authorized_keys"; do
+        if [[ -L "$p" ]]; then ui_fail "SECURITY: $p is a symlink - refusing (possible attack)"; sg_audit "refused key install, symlink: $p"; return 1; fi
+        if [[ -e "$p" && "$(stat -c %U -- "$p")" != "$u" ]]; then ui_fail "SECURITY: $p is not owned by $u - refusing"; return 1; fi
+    done
+    if [[ "$key" == ssh-rsa* ]] && (( $(awk '{print $1}' <<<"$fp") < 3072 )); then
+        ui_warn "RSA key shorter than 3072 bits; ed25519 is recommended."
+    fi
+    if usr_as "$u" grep -qsF -- "$(awk '{print $2}' <<<"$key")" "$home/.ssh/authorized_keys"; then
+        ui_info "Key already present for $u"; return 0
+    fi
+    # The write happens with the user's own privileges.
+    if printf '%s\n' "$key" | usr_as "$u" sh -c 'umask 077; mkdir -p -- "$1" && chmod 700 -- "$1" && cat >> "$1/authorized_keys" && chmod 600 -- "$1/authorized_keys"' _ "$home/.ssh"; then
+        ui_ok "Key added for $u: $fp"
+        sg_audit "ssh key added user=$u fp=$(awk '{print $2}' <<<"$fp")"
+    else
+        ui_fail "Could not write $home/.ssh/authorized_keys"; return 1
+    fi
 }
 
 usr_add_key() {
     sg_need_root || return
     usr_ask || return
     ui_prompt "Paste the PUBLIC key (ssh-ed25519 AAAA... comment)" || return
-    local key="$UI_INPUT" home grp
-    [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+(\ .*)?$ ]] ||
-        { ui_fail "That does not look like an OpenSSH public key"; return; }
-    [[ "$key" == *PRIVATE* ]] && { ui_fail "Never paste private keys!"; return; }
-    ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || { ui_fail "Invalid key"; return; }
-    [[ "$key" == ssh-rsa* ]] && (( $(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $1}') < 3072 )) && ui_warn "RSA key shorter than 3072 bits; ed25519 recommended."
-    home=$(getent passwd "$USR_NAME" | cut -d: -f6); grp=$(id -gn -- "$USR_NAME")
-    install -d -m 700 -o "$USR_NAME" -g "$grp" -- "$home/.ssh"
-    if [[ -f "$home/.ssh/authorized_keys" ]] && grep -qF -- "$(awk '{print $2}' <<<"$key")" "$home/.ssh/authorized_keys"; then
-        ui_info "Key already present"; return
-    fi
-    printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
-    chown "$USR_NAME:$grp" -- "$home/.ssh/authorized_keys"; chmod 600 -- "$home/.ssh/authorized_keys"
-    ui_ok "Key added for $USR_NAME: $(ssh-keygen -lf /dev/stdin <<<"$key")"
-    sg_audit "ssh key added user=$USR_NAME fp=$(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $2}')"
+    usr_install_key "$USR_NAME" "$UI_INPUT"
 }
 
 usr_lock() {
@@ -119,15 +149,7 @@ usr_add_admin() {
     USR_NAME="$u"
     ui_prompt "Paste PUBLIC key (or leave empty to skip)" "" || return
     if [[ -n "$UI_INPUT" ]]; then
-        local key="$UI_INPUT"
-        if ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 && [[ "$key" != *PRIVATE* ]]; then
-            install -d -m 700 -o "$u" -g "$u" -- "/home/$u/.ssh"
-            printf '%s\n' "$key" > "/home/$u/.ssh/authorized_keys"
-            chown "$u:$u" "/home/$u/.ssh/authorized_keys"; chmod 600 "/home/$u/.ssh/authorized_keys"
-            ui_ok "Key installed"; sg_audit "ssh key added user=$u"
-        else
-            ui_fail "Invalid public key - add it later via 'Add SSH key'"
-        fi
+        usr_install_key "$u" "$UI_INPUT" || ui_hint "Add it later via 'Add SSH key to a user'."
     fi
 }
 
@@ -146,7 +168,7 @@ usr_menu() {
         case "$UI_CHOICE" in
             1) usr_list ;;
             2) usr_sudoers | ui_page ;;
-            3) w 2>/dev/null | sed 's/^/  /' ;;
+            3) w 2>/dev/null | sg_clean | sed 's/^/  /' ;;
             4) usr_keys ;;
             5) usr_add_key ;;
             6) usr_lock ;;

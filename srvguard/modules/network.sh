@@ -53,13 +53,13 @@ net_test() {
     ui_prompt "Host or IP" "1.1.1.1" || return
     host="$UI_INPUT"; valid_hostname "$host" || { ui_fail "Invalid host"; return; }
     case "$c" in
-        1) ping -c 4 -W 2 -- "$host" 2>&1 | sed 's/^/  /' ;;
+        1) ping -c 4 -W 2 -- "$host" 2>&1 | sg_clean | sed 's/^/  /' ;;
         2) getent ahosts "$host" | awk '{print "  "$1}' | sort -u ;;
         3) ui_prompt "Port" 443 || return; port="$UI_INPUT"; valid_port "$port" || { ui_fail "Invalid port"; return; }
            if timeout 4 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then ui_ok "$host:$port is reachable"
            else ui_fail "$host:$port is NOT reachable"; fi ;;
-        4) if has_cmd tracepath; then tracepath -m 20 -- "$host" 2>&1 | sed 's/^/  /'
-           elif has_cmd traceroute; then traceroute -m 20 -- "$host" 2>&1 | sed 's/^/  /'
+        4) if has_cmd tracepath; then tracepath -m 20 -- "$host" 2>&1 | sg_clean | sed 's/^/  /'
+           elif has_cmd traceroute; then traceroute -m 20 -- "$host" 2>&1 | sg_clean | sed 's/^/  /'
            else ui_info "Install 'iputils-tracepath' for this feature"; fi ;;
     esac
 }
@@ -160,7 +160,8 @@ fw_setup() {
     [[ -n "$me" ]] && ui_info "Your current IP: $me"
     ui_confirm "Also allow HTTP/HTTPS (80, 443)?" && extra+=(80/tcp 443/tcp)
     ui_prompt "Other ports to allow (space separated, e.g. 51820/udp)" ""
-    for p in $UI_INPUT; do
+    local words=(); sg_words words "$UI_INPUT"
+    for p in "${words[@]}"; do
         if [[ "$p" =~ ^([0-9]+)(/(tcp|udp))?$ ]] && valid_port "${BASH_REMATCH[1]}"; then extra+=("$p"); else ui_warn "Skipping invalid: $p"; fi
     done
     ui_section "Plan"

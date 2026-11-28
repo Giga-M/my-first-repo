@@ -58,13 +58,13 @@ fs_inspect() {
     ui_prompt "File or directory path" || return
     local p="$UI_INPUT"
     [[ -e "$p" && "$p" != *$'\n'* ]] || { ui_fail "Path not found"; return; }
-    ui_section "$p"
-    stat -- "$p" | sed 's/^/  /'
-    has_cmd getfacl && getfacl -p -- "$p" 2>/dev/null | grep -vE '^#|^$' | sed 's/^/  acl: /'
-    has_cmd lsattr && [[ -f "$p" || -d "$p" ]] && lsattr -d -- "$p" 2>/dev/null | sed 's/^/  attr: /'
+    ui_section "$(sg_cleanstr "$p")"
+    stat -- "$p" | sg_clean | sed 's/^/  /'
+    has_cmd getfacl && getfacl -p -- "$p" 2>/dev/null | grep -vE '^#|^$' | sg_clean | sed 's/^/  acl: /'
+    has_cmd lsattr && [[ -f "$p" || -d "$p" ]] && lsattr -d -- "$p" 2>/dev/null | sg_clean | sed 's/^/  attr: /'
     [[ -f "$p" ]] && has_cmd file && ui_kv "Type" "$(file -b -- "$p")"
     [[ -f "$p" ]] && has_cmd dpkg && ui_kv "Package" "$(dpkg -S -- "$p" 2>/dev/null | cut -d: -f1 || echo 'not from a package')"
-    if [[ -d "$p" ]]; then ui_section "Contents"; ls -lah --group-directories-first -- "$p" | head -n 40 | sed 's/^/  /'; fi
+    if [[ -d "$p" ]]; then ui_section "Contents"; ls -lah --group-directories-first -- "$p" | head -n 40 | sg_clean | sed 's/^/  /'; fi
 }
 
 fs_cleanup() {
@@ -83,8 +83,8 @@ fs_cleanup() {
     has_cmd snap && ui_kv "6) Old snap revisions" "$(snap list --all 2>/dev/null | awk '/disabled/' | grep -c .) revision(s)"
     has_cmd docker && ui_kv "7) Docker" "$(docker system df 2>/dev/null | awk 'NR>1{print $1": "$NF}' | tr '\n' ' ')"
     ui_prompt "Clean which items (e.g. 1 2 3, empty = none)" "" || return
-    local i
-    for i in $UI_INPUT; do
+    local i items=(); sg_words items "$UI_INPUT"
+    for i in "${items[@]}"; do
         case "$i" in
             1) apt-get clean && ui_ok "APT cache cleaned" ;;
             2) ui_prompt "Keep journal size" "200M"; [[ "$UI_INPUT" =~ ^[0-9]+[KMG]$ ]] || UI_INPUT=200M

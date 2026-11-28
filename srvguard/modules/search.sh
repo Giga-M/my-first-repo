@@ -12,10 +12,10 @@ src_by_name() {
     fs_ask_dir "Search in directory" "/" || return
     ui_section "Files matching '$pat' in $FS_DIR (max $SG_MAX_RESULTS)"
     if has_cmd plocate && [[ "$pat" != */* ]] && ui_confirm "Use fast 'locate' index (may be up to a day old)?"; then
-        plocate -i -l "$SG_MAX_RESULTS" -- "$pat" 2>/dev/null | grep -F -- "$FS_DIR" | sed 's/^/  /'
+        plocate -i -l "$SG_MAX_RESULTS" -- "$pat" 2>/dev/null | grep -F -- "$FS_DIR" | sg_clean | sed 's/^/  /'
         return
     fi
-    sg_low find "$FS_DIR" -xdev -iname "$pat" -printf '%TY-%Tm-%Td\t%s\t%p\n' 2>/dev/null | src_limit |
+    sg_low find "$FS_DIR" -xdev -iname "$pat" -printf '%TY-%Tm-%Td\t%s\t%p\n' 2>/dev/null | src_limit | sg_clean |
         while IFS=$'\t' read -r d s p; do printf '  %s  %8s  %s\n' "$d" "$(human_bytes "$s")" "$p"; done
 }
 
@@ -31,7 +31,7 @@ src_content() {
     # skip binaries and files > 10MB to protect a small server
     sg_low find "$FS_DIR" -xdev -type f -size -10M -print0 2>/dev/null |
         sg_low xargs -0 -r grep -I -n -s -H --color=never "$mode" "${ci[@]}" -m 3 -e "$pat" -- 2>/dev/null |
-        src_limit | awk -v c="$C_CYAN" -v r="$C_RESET" -F: '{f=$1; l=$2; $1=""; $2=""; t=substr($0,3); printf "  %s%s:%s%s  %s\n", c, f, l, r, substr(t,1,120)}' | ui_page
+        src_limit | sg_clean | awk -v c="$C_CYAN" -v r="$C_RESET" -F: '{f=$1; l=$2; $1=""; $2=""; t=substr($0,3); printf "  %s%s:%s%s  %s\n", c, f, l, r, substr(t,1,120)}' | ui_page
 }
 
 src_logs() {
@@ -48,12 +48,12 @@ src_logs() {
     {
     if [[ "$w" == 1 || "$w" == 3 ]] && has_cmd journalctl; then
         ui_section "Journal"
-        journalctl --no-pager -q -o short-iso "${since[@]}" -g "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | sed 's/^/  /'
+        journalctl --no-pager -q -o short-iso "${since[@]}" -g "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | sg_clean | sed 's/^/  /'
     fi
     if [[ "$w" == 2 || "$w" == 3 ]]; then
         ui_section "/var/log"
         sg_low find /var/log -xdev -type f -readable \( -name '*.log' -o -name '*.log.[0-9]*' -o -name 'syslog*' -o -name 'messages*' -o -name 'auth.log*' -o -name 'kern.log*' \) -print0 2>/dev/null |
-            sg_low xargs -0 -r zgrep -H -F -i -s -- "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | cut -c1-200 | sed 's/^/  /'
+            sg_low xargs -0 -r zgrep -H -F -i -s -- "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | cut -c1-200 | sg_clean | sed 's/^/  /'
     fi
     } | ui_page
 }
@@ -72,7 +72,7 @@ src_by_attr() {
         *) return ;;
     esac
     ui_section "Results (max $SG_MAX_RESULTS)"
-    sg_low find "$FS_DIR" -xdev -type f "${args[@]}" -printf '%m\t%u:%g\t%s\t%p\n' 2>/dev/null | src_limit |
+    sg_low find "$FS_DIR" -xdev -type f "${args[@]}" -printf '%m\t%u:%g\t%s\t%p\n' 2>/dev/null | src_limit | sg_clean |
         while IFS=$'\t' read -r m o s p; do printf '  %4s  %-16s %8s  %s\n' "$m" "$o" "$(human_bytes "$s")" "$p"; done | ui_page
 }
 
@@ -80,13 +80,13 @@ src_package() {
     ui_menu "Package search" "1|Which package owns a file" "2|Which package provides a command" "3|Files installed by a package"
     case "$UI_CHOICE" in
         1) ui_prompt "Full file path" || return; valid_pattern "$UI_INPUT" || return
-           dpkg -S -- "$UI_INPUT" 2>&1 | sed 's/^/  /' ;;
+           dpkg -S -- "$UI_INPUT" 2>&1 | sg_clean | sed 's/^/  /' ;;
         2) ui_prompt "Command name" || return; [[ "$UI_INPUT" =~ ^[A-Za-z0-9._+-]+$ ]] || { ui_fail "Invalid"; return; }
            local p; p=$(command -v -- "$UI_INPUT")
            if [[ -n "$p" ]]; then ui_kv "Path" "$p"; dpkg -S -- "$(readlink -f -- "$p")" 2>/dev/null | sed 's/^/  /'
            else ui_info "Not installed."; [[ -x /usr/lib/command-not-found ]] && /usr/lib/command-not-found -- "$UI_INPUT" 2>&1 | sed 's/^/  /'; fi ;;
         3) ui_prompt "Package name" || return; [[ "$UI_INPUT" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] || { ui_fail "Invalid"; return; }
-           dpkg -L -- "$UI_INPUT" 2>&1 | ui_page ;;
+           dpkg -L -- "$UI_INPUT" 2>&1 | sg_clean | ui_page ;;
     esac
 }
 

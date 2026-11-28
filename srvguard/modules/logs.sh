@@ -6,11 +6,11 @@
 log_errors() {
     ui_section "Errors since last boot (priority err and above)"
     if has_cmd journalctl && journalctl -q -n1 >/dev/null 2>&1; then
-        journalctl -b -p err --no-pager -q -o short-iso 2>/dev/null | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+        journalctl -b -p err --no-pager -q -o short-iso 2>/dev/null | tail -n 60 | cut -c1-200 | sg_clean | sed 's/^/  /'
         ui_section "Most frequent error sources"
-        journalctl -b -p err --no-pager -q -o short 2>/dev/null | awk '{s=$5; sub(/\[.*$/,"",s); sub(/:$/,"",s); c[s]++} END{for(k in c) print c[k], k}' | sort -rn | head -n 8 | sed 's/^/  /'
+        journalctl -b -p err --no-pager -q -o short 2>/dev/null | awk '{s=$5; sub(/\[.*$/,"",s); sub(/:$/,"",s); c[s]++} END{for(k in c) print c[k], k}' | sort -rn | head -n 8 | sg_clean | sed 's/^/  /'
     elif [[ -r /var/log/syslog ]]; then
-        grep -iE 'error|fail|critical' /var/log/syslog | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+        grep -iE 'error|fail|critical' /var/log/syslog | tail -n 60 | cut -c1-200 | sg_clean | sed 's/^/  /'
     else
         ui_info "No accessible system log (try sudo)"
     fi
@@ -19,9 +19,9 @@ log_errors() {
 log_kernel() {
     ui_section "Kernel warnings & errors"
     if has_cmd journalctl && journalctl -k -q -n1 >/dev/null 2>&1; then
-        journalctl -k -b -p warning --no-pager -q -o short-iso 2>/dev/null | tail -n 50 | cut -c1-200 | sed 's/^/  /'
+        journalctl -k -b -p warning --no-pager -q -o short-iso 2>/dev/null | tail -n 50 | cut -c1-200 | sg_clean | sed 's/^/  /'
     else
-        dmesg -T --level=err,warn 2>/dev/null | tail -n 50 | sed 's/^/  /' || ui_info "dmesg restricted (try sudo)"
+        dmesg -T --level=err,warn 2>/dev/null | tail -n 50 | sg_clean | sed 's/^/  /' || ui_info "dmesg restricted (try sudo)"
     fi
 }
 
@@ -71,9 +71,9 @@ log_tail() {
     ui_info "Following $LOG_PICK - press Ctrl+C to stop"
     trap 'true' INT
     if [[ -n "$hl" ]] && valid_pattern "$hl"; then
-        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | grep --line-buffered --color=always -i -F -e "$hl" -e ''
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | sg_clean | grep --line-buffered --color=always -i -F -e "$hl" -e ''
     else
-        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | sg_clean
     fi
     trap - INT
     echo
@@ -82,7 +82,7 @@ log_tail() {
 log_view() {
     log_choose_file || return
     ui_prompt "Number of lines" 200; valid_int "$UI_INPUT" || UI_INPUT=200
-    tail -n "$UI_INPUT" -- "$LOG_PICK" | ui_page
+    tail -n "$UI_INPUT" -- "$LOG_PICK" | sg_clean | ui_page
 }
 
 log_journal_space() {
@@ -124,7 +124,7 @@ log_menu() {
             5) log_tail ;;
             6) log_journal_space ;;
             7) log_boots ;;
-            8) tail -n 100 -- "$SG_LOG_FILE" 2>/dev/null | ui_page ;;
+            8) tail -n 100 -- "$SG_LOG_FILE" 2>/dev/null | sg_clean | ui_page ;;
             0|q|Q) return ;;
             *) ui_warn "Invalid option" ;;
         esac

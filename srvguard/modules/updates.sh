@@ -61,8 +61,20 @@ upd_run_apt() {  # upd_run_apt "description" apt-get args...
     local log rc; log=$(upd_apt_log)
     sg_audit "apt start: $desc"
     ui_info "Running: $* (log: $log)"
-    sg_low "$@" 2>&1 | tee "$log" | grep --line-buffered -E '^(Setting up|Unpacking|Removing|Get:[0-9]+|E:|W:)' | cut -c1-$(( $(ui_width) - 4 )) | sed 's/^/   /'
-    rc=${PIPESTATUS[0]}
+    [[ -z "${TMUX:-}${STY:-}" && -n "${SSH_CONNECTION:-}$(sg_my_ip)" ]] &&
+        ui_hint "Over SSH: the update keeps running even if your connection drops."
+    # apt/dpkg must never be killed half-way (broken packages). Run it detached
+    # from the terminal: it ignores Ctrl+C / hang-up and writes only to the log.
+    ( trap '' INT HUP PIPE QUIT; sg_low "$@" < /dev/null > "$log" 2>&1; echo "$?" > "$log.rc" ) &
+    local pid=$!
+    trap 'printf "\n"; ui_warn "Ctrl+C ignored: interrupting apt can break dpkg. It continues in the background (log: $log)."' INT
+    tail -n +1 --pid="$pid" -f -- "$log" 2>/dev/null |
+        grep --line-buffered -E '^(Setting up|Unpacking|Removing|Get:[0-9]+|E:|W:)' |
+        awk -v w=$(( $(ui_width) - 4 )) '{print "   " substr($0, 1, w); fflush()}'
+    wait "$pid" 2>/dev/null
+    trap 'echo; exit 130' INT
+    rc=$(cat -- "$log.rc" 2>/dev/null); rm -f -- "$log.rc"
+    valid_int "${rc:-x}" || rc=1
     sg_unlock
     rm -f -- "$SG_STATE_DIR/updates.cache"
     if (( rc == 0 )); then ui_ok "$desc completed"; sg_audit "apt ok: $desc"
@@ -199,8 +211,8 @@ upd_pkg_search() {
 upd_install_pkg() {
     sg_need_root || return
     ui_prompt "Package(s) to install (space separated)" || return
-    local p pk=()
-    for p in $UI_INPUT; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] && pk+=("$p") || ui_warn "Skipping invalid name: $p"; done
+    local p pk=() words=(); sg_words words "$UI_INPUT"
+    for p in "${words[@]}"; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] && pk+=("$p") || ui_warn "Skipping invalid name: $p"; done
     (( ${#pk[@]} )) || return
     apt-get -s install "${pk[@]}" 2>&1 | grep -E '^(Inst|E:)' | sed 's/^/  /' | head -n 30
     ui_confirm "Install: ${pk[*]}?" || return

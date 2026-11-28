@@ -8,6 +8,14 @@
 # ---------------------------------------------------------------------------
 set -o nounset -o pipefail
 
+# Drop shell functions imported from the environment: an exported function
+# named like a command (grep, rm, ...) would otherwise shadow it.
+# (Only when executed: when sourced, e.g. by the test-suite, keep the caller's functions.)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    for _f in $(compgen -A function); do unset -f "$_f"; done
+fi
+unset _f BASH_ENV ENV
+
 # Resolve install directory (follows the /usr/local/bin symlink).
 SG_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SG_HOME="$(cd -- "$(dirname -- "$SG_SELF")" && pwd -P)"
@@ -229,12 +237,12 @@ sg_cli() {
             [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard find <pattern> [dir]"; return 64; }
             local d; d=$(valid_dir "${2:-/}") || { ui_err "Invalid directory"; return 64; }
             local res; res=$(sg_low find "$d" -xdev -iname "$1" 2>/dev/null | head -n "$SG_MAX_RESULTS")
-            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+            [[ -n "$res" ]] && printf '%s\n' "$res" | sg_clean ;;
         grep)
             [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard grep <text> [dir]"; return 64; }
             local d; d=$(valid_dir "${2:-/etc}") || { ui_err "Invalid directory"; return 64; }
             local res; res=$(sg_low grep -rIlsF --exclude-dir={proc,sys,dev,run} -e "$1" -- "$d" 2>/dev/null | head -n "$SG_MAX_RESULTS")
-            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+            [[ -n "$res" ]] && printf '%s\n' "$res" | sg_clean ;;
         integrity)
             case "${1:-check}" in
                 init)  integrity_init ;;
@@ -268,4 +276,4 @@ main() {
 }
 
 # Allow sourcing for tests without starting the UI.
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit $?; fi

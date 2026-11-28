@@ -191,13 +191,13 @@ ssh_lookup_ip() {
 
 ssh_sessions() {
     ui_section "Currently logged in"
-    who -u 2>/dev/null | sed 's/^/  /'
+    who -u 2>/dev/null | sg_clean | sed 's/^/  /'
     ui_section "Last logins (wtmp)"
-    if has_cmd last; then last -n 15 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+    if has_cmd last; then last -n 15 -w -a 2>/dev/null | grep -v '^$' | sg_clean | sed 's/^/  /'
     else ui_info "'last' not available"; fi
     if sg_is_root && has_cmd lastb; then
         ui_section "Last failed logins (btmp)"
-        lastb -n 10 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+        lastb -n 10 -w -a 2>/dev/null | grep -v '^$' | sg_clean | sed 's/^/  /'
     fi
 }
 

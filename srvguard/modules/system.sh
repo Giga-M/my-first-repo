@@ -241,7 +241,7 @@ proc_kill() {
         ui_fail "Refusing to kill PID $pid (init or this session)."; return
     fi
     if ! ps -p "$pid" >/dev/null 2>&1; then ui_fail "No such process"; return; fi
-    ps -o pid,user,pcpu,pmem,etime,args -p "$pid" | sed 's/^/  /'
+    ps -o pid,user,pcpu,pmem,etime,args -p "$pid" | sg_clean | sed 's/^/  /'
     local comm; comm=$(ps -o comm= -p "$pid")
     if [[ "$comm" =~ ^(sshd|sshd-session|systemd|systemd-journal|dbus-daemon|init)$ ]]; then
         ui_confirm_word "'$comm' is a critical process. Killing it may lock you out." "kill" || return
@@ -279,7 +279,7 @@ proc_oom() {
         out=$(journalctl -k --no-pager -q -o short-iso 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
     fi
     [[ -z "$out" ]] && out=$(dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
-    if [[ -z "$out" ]]; then ui_ok "No OOM events found"; else sed 's/^/  /' <<<"$out"; fi
+    if [[ -z "$out" ]]; then ui_ok "No OOM events found"; else sed 's/^/  /' <<<"$out" | sg_clean; fi
 }
 
 sys_menu_processes() {
@@ -291,7 +291,7 @@ sys_menu_processes() {
         case "$UI_CHOICE" in
             1) proc_top pcpu 20 ;;
             2) proc_top rss 20 ;;
-            3) if has_cmd pstree; then pstree -pu | head -n 80; else ps -ejH -o pid,user,args | cut -c1-120 | head -n 80; fi ;;
+            3) if has_cmd pstree; then pstree -pu | head -n 80 | sg_clean; else ps -ejH -o pid,user,args | cut -c1-120 | head -n 80 | sg_clean; fi ;;
             4) proc_find ;;
             5) proc_kill ;;
             6) proc_zombies ;;

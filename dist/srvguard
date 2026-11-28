@@ -9,6 +9,14 @@
 # ---------------------------------------------------------------------------
 set -o nounset -o pipefail
 
+# Drop shell functions imported from the environment: an exported function
+# named like a command (grep, rm, ...) would otherwise shadow it.
+# (Only when executed: when sourced, e.g. by the test-suite, keep the caller's functions.)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    for _f in $(compgen -A function); do unset -f "$_f"; done
+fi
+unset _f BASH_ENV ENV
+
 # Resolve install directory (follows the /usr/local/bin symlink).
 SG_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SG_HOME="$(cd -- "$(dirname -- "$SG_SELF")" && pwd -P)"
@@ -18,7 +26,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) ))
     echo "srvguard requires bash >= 4.4" >&2; exit 1
 fi
 
-# ===== single-file build 2026-11-28 21:15 UTC (commit 5f65ffa) =====
+# ===== single-file build 2026-11-28 21:42 UTC (commit abc0e09) =====
 SG_BUNDLED=1
 
 # ===== lib/ui.sh =====
@@ -39,7 +47,7 @@ ui_init() {
         C_WHITE=$'\e[97m' C_GRAY=$'\e[90m'  C_INV=$'\e[7m'
     fi
 
-    local cs="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    local cs="${SG_LOCALE_ORIG-${LC_ALL:-${LC_CTYPE:-${LANG:-}}}}"
     if [[ "${SG_ASCII:-0}" != "1" && "$cs" =~ [Uu][Tt][Ff]-?8 ]]; then
         S_OK='✔' S_WARN='⚠' S_FAIL='✘' S_INFO='ℹ' S_ARROW='›' S_DOT='·'
         B_H='─' B_V='│' B_TL='╭' B_TR='╮' B_BL='╰' B_BR='╯'
@@ -78,7 +86,7 @@ ui_vlen() {
     printf '%s' "${#s}"
 }
 
-ui_strip() { sed 's/\x1b\[[0-9;]*m//g'; }
+ui_strip() { sed 's/\x1b\[[0-9;]*m//g' | sg_clean; }
 
 ui_clear() {
     if [[ -t 1 && "${SG_NO_CLEAR:-0}" != "1" ]]; then printf '\e[H\e[2J'; fi
@@ -157,7 +165,7 @@ ui_meter() {
 # Render tab-separated stdin as an aligned table. First line = header.
 # Pure awk (no dependency on `column`); ANSI codes are ignored for widths.
 ui_table() {
-    awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
+    sg_clean | awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
         function vlen(s) { gsub(/\033\[[0-9;]*m/, "", s); gsub(/[\200-\277]/, "", s); return length(s) }
         { rows[NR] = $0; if (NF > nf) nf = NF
           for (i = 1; i <= NF; i++) { l = vlen($i); if (l > w[i]) w[i] = l } }
@@ -329,7 +337,21 @@ has_systemd(){ [[ -d /run/systemd/system ]] && has_cmd systemctl; }
 sg_harden_env() {
     # Fixed PATH so a hostile $PATH cannot hijack commands run as root.
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    # Variables that can inject code into the programs we run.
+    unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP \
+          PERL5LIB PERL5OPT PERLLIB RUBYOPT RUBYLIB NODE_OPTIONS LOCALDOMAIN HOSTALIASES RES_OPTIONS \
+          LESSOPEN LESSCLOSE LESSKEY EDITOR VISUAL PROMPT_COMMAND
+    # Pagers must never offer a shell escape (matters when sudo is restricted).
+    export PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat LESSSECURE=1 SYSTEMD_LESS=FRXMK
+    # Predictable, locale-independent parsing and regex ranges ([a-z] etc).
+    SG_LOCALE_ORIG="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [[ -d /usr/lib/locale/C.utf8 || -d /usr/lib/locale/C.UTF-8 ]]; then export LC_ALL=C.UTF-8; else export LC_ALL=C; fi
     export LC_NUMERIC=C
+    if sg_is_root; then
+        export TMPDIR=/tmp
+        # Test hooks are honoured only for non-root users or in explicit dev mode.
+        if [[ "${SG_DEV:-0}" != "1" ]]; then unset SG_LOG_DIR_OVERRIDE SG_STATE_DIR_OVERRIDE SG_AUTH_LOG; fi
+    fi
     umask 022   # our own files are created with explicit private modes
     unset IFS CDPATH ENV BASH_ENV GLOBIGNORE
     IFS=$' \t\n'
@@ -365,8 +387,10 @@ sg_load_config() {
     [[ -f "$file" && -r "$file" ]] || return 0
     owner=$(stat -c %u -- "$file" 2>/dev/null) || return 0
     perm=$(stat -c %a -- "$file" 2>/dev/null) || return 0
-    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )); then
-        ui_warn "Ignoring insecure config $file (must be owned by root and not group/world-writable)"
+    local dperm downer; dperm=$(stat -c %a -- "$(dirname -- "$file")"); downer=$(stat -c %u -- "$(dirname -- "$file")")
+    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )) || [[ -L "$file" ]] ||
+       { [[ "$downer" != "0" && "$downer" != "${EUID}" ]] || (( 8#$dperm & 8#022 )); }; then
+        ui_warn "Ignoring insecure config $file (file and its directory must be owned by root and not group/world-writable)"
         return 0
     fi
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -395,18 +419,20 @@ sg_load_config() {
 # --- Self integrity: refuse to run as root from insecure files -------------
 sg_self_check() {
     sg_is_root || return 0
-    local f bad=0 perm owner fix="run install.sh to fix"
-    (( ${SG_BUNDLED:-0} )) && fix="run: sudo $SG_SELF install"
+    # Code that a non-root user can modify must never run as root: they could
+    # edit it (even while it runs, bash reads scripts incrementally).
+    local f bad=0 perm owner fix="run install.sh"
+    (( ${SG_BUNDLED:-0} )) && fix="run: sudo bash $SG_SELF install"
     while IFS= read -r -d '' f; do
         owner=$(stat -c %u -- "$f"); perm=$(stat -c %a -- "$f")
         if (( 8#$perm & 8#002 )); then
             ui_err "SECURITY: $f is world-writable. Refusing to run as root (fix: chmod go-w $f)."
             bad=2
         elif [[ "$owner" != "0" ]] || (( 8#$perm & 8#020 )); then
-            [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable ($fix)."
-            (( bad == 0 )) && bad=1
+            if [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]]; then :
+            else ui_err "SECURITY: $f is not root-owned or is group-writable. Refusing to run as root ($fix)."; bad=2; fi
         fi
-    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF"
+    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF" "$(dirname -- "$SG_SELF")"
              else find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null; fi)
     (( bad == 2 )) && exit 1
     return 0
@@ -500,6 +526,10 @@ valid_unit()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; }
 valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
 valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$ && "$1" != *..* ]] || valid_ip "$1"; }
 valid_pattern()  { [[ -n "$1" && ${#1} -le 256 && "$1" != *$'\n'* ]]; }
+# Split user input into words WITHOUT pathname expansion ("*" stays "*").
+# usage: sg_words arrayname "$input"
+sg_words() { IFS=$' \t' read -r -a "$1" <<<"$2"; }
+
 valid_jail()     { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; }
 
 # Validate a directory path supplied by the user; prints canonical path.
@@ -512,6 +542,16 @@ valid_dir() {
     printf '%s' "$real"
 }
 
+# --- Untrusted text ------------------------------------------------------------
+# Log lines, file names, process arguments and file contents can contain
+# terminal control sequences (title/clipboard changes, fake output...).
+# Replace every control character except TAB and LF before display.
+sg_clean() {
+    if has_cmd stdbuf; then LC_ALL=C stdbuf -oL tr '\000-\010\013-\037\177' '?'
+    else LC_ALL=C tr '\000-\010\013-\037\177' '?'; fi
+}
+sg_cleanstr() { printf '%s' "$1" | LC_ALL=C tr '\000-\010\012-\037\177' '?'; }
+
 # --- Formatting ------------------------------------------------------------
 human_bytes() {
     if has_cmd numfmt; then numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1"
@@ -519,8 +559,16 @@ human_bytes() {
 }
 
 # The IP of the SSH client running this session (used for anti-lockout).
+# sudo strips SSH_CONNECTION, so also look at the login session's ancestors.
 sg_my_ip() {
-    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}" pid=$$ i
+    if [[ -z "$c" ]] && sg_is_root; then
+        for (( i = 0; i < 12 && pid > 1; i++ )); do
+            c=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p')
+            [[ -n "$c" ]] && break
+            pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null) || break
+        done
+    fi
     [[ -z "$c" ]] && c=$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')
     c="${c%% *}"
     valid_ip "$c" && printf '%s' "$c"
@@ -782,7 +830,7 @@ proc_kill() {
         ui_fail "Refusing to kill PID $pid (init or this session)."; return
     fi
     if ! ps -p "$pid" >/dev/null 2>&1; then ui_fail "No such process"; return; fi
-    ps -o pid,user,pcpu,pmem,etime,args -p "$pid" | sed 's/^/  /'
+    ps -o pid,user,pcpu,pmem,etime,args -p "$pid" | sg_clean | sed 's/^/  /'
     local comm; comm=$(ps -o comm= -p "$pid")
     if [[ "$comm" =~ ^(sshd|sshd-session|systemd|systemd-journal|dbus-daemon|init)$ ]]; then
         ui_confirm_word "'$comm' is a critical process. Killing it may lock you out." "kill" || return
@@ -820,7 +868,7 @@ proc_oom() {
         out=$(journalctl -k --no-pager -q -o short-iso 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
     fi
     [[ -z "$out" ]] && out=$(dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
-    if [[ -z "$out" ]]; then ui_ok "No OOM events found"; else sed 's/^/  /' <<<"$out"; fi
+    if [[ -z "$out" ]]; then ui_ok "No OOM events found"; else sed 's/^/  /' <<<"$out" | sg_clean; fi
 }
 
 sys_menu_processes() {
@@ -832,7 +880,7 @@ sys_menu_processes() {
         case "$UI_CHOICE" in
             1) proc_top pcpu 20 ;;
             2) proc_top rss 20 ;;
-            3) if has_cmd pstree; then pstree -pu | head -n 80; else ps -ejH -o pid,user,args | cut -c1-120 | head -n 80; fi ;;
+            3) if has_cmd pstree; then pstree -pu | head -n 80 | sg_clean; else ps -ejH -o pid,user,args | cut -c1-120 | head -n 80 | sg_clean; fi ;;
             4) proc_find ;;
             5) proc_kill ;;
             6) proc_zombies ;;
@@ -869,7 +917,8 @@ AUD_FIXES=()
 
 # aud <PASS|WARN|FAIL|INFO|SKIP> "title" ["detail"] ["fix command / advice"]
 aud() {
-    local r="$1" t="$2" d="${3:-}" fix="${4:-}" line
+    local r="$1" t d fix="${4:-}" line
+    t=$(sg_cleanstr "$2"); d=$(sg_cleanstr "${3:-}")   # findings may contain attacker-chosen names
     case "$r" in
         PASS) AUD_PASS=$((AUD_PASS+1)); line="$(ui_ok "$t")" ;;
         WARN) AUD_WARN=$((AUD_WARN+1)); line="$(ui_warn "$t")" ;;
@@ -927,7 +976,16 @@ audit_ssh() {
     v=$(ssh_eff permitemptypasswords)
     [[ "${v:-no}" == "no" ]] && aud PASS "Empty passwords not permitted" || aud FAIL "PermitEmptyPasswords is enabled" "" "Set PermitEmptyPasswords no"
     v=$(ssh_eff maxauthtries); v=${v:-6}
-    if valid_int "$v" && (( v <= 4 )); then aud PASS "MaxAuthTries $v"; else aud WARN "MaxAuthTries is $v (recommended <= 4)" "" "Set MaxAuthTries 3"; fi
+    if valid_int "$v" && (( v <= 4 )); then aud PASS "MaxAuthTries $v"; else aud WARN "MaxAuthTries is $v (recommended <= 4)" "" "Set MaxAuthTries 4"; fi
+    v=$(ssh_eff permituserenvironment)
+    [[ "${v:-no}" == "no" ]] && aud PASS "PermitUserEnvironment disabled" || aud FAIL "PermitUserEnvironment is enabled (users can inject LD_PRELOAD etc.)" "" "Set PermitUserEnvironment no"
+    local f wf=''
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [[ -e "$f" ]] || continue
+        if [[ "$(stat -c %u -- "$f")" != 0 ]] || (( 8#$(stat -c %a -- "$f") & 8#022 )); then wf+="$f "; fi
+    done
+    [[ -z "$wf" ]] && aud PASS "sshd config files are root-owned and not writable by others" ||
+        aud FAIL "sshd config writable by non-root: $wf" "" "chown root:root <file>; chmod 644 <file>"
     v=$(ssh_eff x11forwarding)
     [[ "${v:-no}" == "no" ]] && aud PASS "X11 forwarding disabled" || aud WARN "X11 forwarding enabled" "" "Set X11Forwarding no"
     v=$(ssh_eff logingracetime); v=${v:-120}
@@ -953,6 +1011,23 @@ audit_firewall() {
         aud PASS "iptables input filtering present"
     else
         aud FAIL "No active host firewall detected" "" "Network & Firewall > Set up UFW (keeps SSH open)"
+    fi
+    # IPv6: a firewall that only filters IPv4 leaves every service open on IPv6.
+    if [[ "$(sysctl_get net.ipv6.conf.all.disable_ipv6)" == 0 ]] && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+        if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active' && grep -qsE '^IPV6=no' /etc/default/ufw; then
+            aud FAIL "Server has public IPv6 but UFW does not filter IPv6 (IPV6=no)" "" "Set IPV6=yes in /etc/default/ufw, then: ufw reload"
+        else
+            aud PASS "IPv6 is covered by the firewall configuration"
+        fi
+    fi
+    # Docker publishes ports through its own iptables chains, BEFORE ufw rules.
+    if has_cmd docker && docker info >/dev/null 2>&1; then
+        local pub; pub=$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|:::):[0-9]+' | awk '{print $1}' | tr '\n' ' ')
+        if [[ -n "$pub" ]]; then
+            aud WARN "Docker containers publish ports on all interfaces, bypassing UFW: $pub" "" "Publish as 127.0.0.1:PORT:PORT, or filter in the DOCKER-USER chain"
+        else
+            aud PASS "No Docker ports published on all interfaces"
+        fi
     fi
 }
 
@@ -996,6 +1071,13 @@ audit_updates() {
     if [[ "$st" == "install ok installed" ]]; then
         if grep -qsE 'Unattended-Upgrade\s+"1"' /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/*auto-upgrades 2>/dev/null; then
             aud PASS "Automatic security updates enabled"
+            local stamp age
+            stamp=$(ls -1t /var/lib/apt/periodic/unattended-upgrades-stamp /var/log/unattended-upgrades/unattended-upgrades.log 2>/dev/null | head -n1)
+            if [[ -n "$stamp" ]]; then
+                age=$(( ($(date +%s) - $(stat -c %Y -- "$stamp")) / 86400 ))
+                if (( age > 3 )); then aud WARN "Automatic updates last ran $age days ago (stalled?)" "" "Check: systemctl status apt-daily-upgrade.timer; journalctl -u apt-daily-upgrade"
+                else aud PASS "Automatic updates ran within the last $(( age + 1 )) day(s)"; fi
+            fi
         else
             aud WARN "unattended-upgrades installed but not enabled" "" "Updates > Configure automatic security updates"
         fi
@@ -1258,27 +1340,51 @@ security_harden_ssh() {
     fi
     valid_username "$admin" && id "$admin" >/dev/null 2>&1 || { ui_fail "User '$admin' does not exist"; return; }
     local ahome; ahome=$(getent passwd "$admin" | cut -d: -f6)
-    [[ -s "$ahome/.ssh/authorized_keys" ]] && nkeys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$ahome/.ssh/authorized_keys")
-    local is_sudo=0; id -nG "$admin" | grep -qwE 'sudo|admin|wheel' && is_sudo=1
-    ui_kv "Admin user" "$admin (sudo: $([[ $is_sudo == 1 ]] && echo yes || echo NO), ssh keys: $nkeys)"
+    # --- lock-out pre-flight: can this admin really log in AND become root? ---
+    # (keys are read with the admin's own privileges: never follow user symlinks as root)
+    nkeys=$(usr_as "$admin" cat -- "$ahome/.ssh/authorized_keys" 2>/dev/null | grep -cE '^[^#]*(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-)')
+    local pwst pw_set=0 locked=0 sudo_rules nopw=0 can_sudo=0 sudo_ok=0
+    pwst=$(passwd -S -- "$admin" 2>/dev/null | awk '{print $2}')
+    [[ "$pwst" == P ]] && pw_set=1
+    [[ "$pwst" == L ]] && locked=1
+    local exp; exp=$(getent shadow "$admin" | cut -d: -f8)
+    if valid_int "${exp:-x}" && (( exp > 0 && exp <= $(date +%s) / 86400 )); then locked=1; fi
+    sudo_rules=$(sudo -n -l -U "$admin" 2>/dev/null | sed -n '/may run the following/,$p')
+    grep -qE '\((ALL|root)' <<<"$sudo_rules" && can_sudo=1
+    grep -q 'NOPASSWD' <<<"$sudo_rules" && nopw=1
+    (( can_sudo && (pw_set || nopw) )) && sudo_ok=1
+    local allowed=1 au; au=$(ssh_eff allowusers)
+    if [[ -n "$au" ]]; then SSHD_T=''; grep -qwiE "^allowusers ($admin|$admin@.*)$" <<<"$(sshd -T 2>/dev/null)" || allowed=0; fi
 
-    if (( is_sudo )); then
+    ui_kv "Admin user" "$admin"
+    ui_kv "  SSH keys" "$nkeys"
+    ui_kv "  Password" "$( ((pw_set)) && echo set || echo 'NOT set')"
+    ui_kv "  sudo" "$( ((sudo_ok)) && echo "works$( ((nopw)) && echo ' (NOPASSWD)')" || { ((can_sudo)) && echo 'rule exists but no password to authenticate' || echo NO; })"
+    (( locked )) && { ui_fail "Account '$admin' is locked/expired - fix that first (Users > Unlock)."; return 1; }
+    (( allowed )) || ui_warn "AllowUsers does not include '$admin'."
+
+    local can_login=0
+    (( allowed && (nkeys > 0 || pw_set) )) && can_login=1
+    if (( sudo_ok && can_login )); then
         pr=no
     else
-        ui_warn "'$admin' is not in the sudo group: keeping root key login (prohibit-password)."
         pr=prohibit-password
+        ui_warn "Keeping root key login (prohibit-password): '$admin' could not reliably log in AND use sudo."
+        (( nkeys == 0 )) && ui_hint "Add an SSH key: Users > Add SSH key to a user"
+        (( sudo_ok )) || ui_hint "Give sudo rights + a password: usermod -aG sudo $admin && passwd $admin"
     fi
     lines+=("PermitRootLogin $pr")
-    if (( nkeys > 0 )); then
+    if (( nkeys > 0 && allowed )); then
         if ui_confirm "Disable password logins (keys only)? Recommended"; then pa=no; else pa=yes; fi
     else
-        ui_warn "No SSH keys for '$admin': password login stays enabled to avoid lock-out."
+        ui_warn "No usable SSH key for '$admin': password login stays enabled to avoid lock-out."
         ui_hint "Add a key first: Users > Add SSH key, then re-run this wizard."
         pa=yes
     fi
     lines+=("PasswordAuthentication $pa")
     [[ "$pa" == no ]] && lines+=("KbdInteractiveAuthentication no")
-    lines+=("PermitEmptyPasswords no" "MaxAuthTries 3" "LoginGraceTime 30" "X11Forwarding no"
+    # MaxAuthTries 4: low enough for brute force, high enough for agents holding several keys
+    lines+=("PermitEmptyPasswords no" "MaxAuthTries 4" "LoginGraceTime 30" "X11Forwarding no"
             "ClientAliveInterval 300" "ClientAliveCountMax 2" "AllowAgentForwarding no")
 
     ui_section "Preview"
@@ -1384,10 +1490,10 @@ integrity_check() {
     removed=$(comm -23 <(cut -c67- "$d/baseline.sha256" | sort) <(cut -c67- "$cur" | sort))
     meta=$(diff <(cat "$d/baseline.meta") <(integrity_meta) 2>/dev/null | grep '^>' | cut -c3- | head -n 30)
     rm -f -- "$cur"
-    if [[ -n "$changed" ]]; then rc=2; ui_fail "Modified files ($(grep -c . <<<"$changed")):"; sed 's/^/     /' <<<"$changed" | head -n 50; fi
-    if [[ -n "$added"   ]]; then rc=2; ui_warn "New files ($(grep -c . <<<"$added")):";     sed 's/^/     /' <<<"$added" | head -n 50; fi
-    if [[ -n "$removed" ]]; then rc=2; ui_warn "Removed files ($(grep -c . <<<"$removed")):"; sed 's/^/     /' <<<"$removed" | head -n 50; fi
-    if [[ -n "$meta"    ]]; then rc=2; ui_warn "Permission/ownership changes (mode uid gid path):"; sed 's/^/     /' <<<"$meta"; fi
+    if [[ -n "$changed" ]]; then rc=2; ui_fail "Modified files ($(grep -c . <<<"$changed")):"; sed 's/^/     /' <<<"$changed" | head -n 50 | sg_clean; fi
+    if [[ -n "$added"   ]]; then rc=2; ui_warn "New files ($(grep -c . <<<"$added")):";     sed 's/^/     /' <<<"$added" | head -n 50 | sg_clean; fi
+    if [[ -n "$removed" ]]; then rc=2; ui_warn "Removed files ($(grep -c . <<<"$removed")):"; sed 's/^/     /' <<<"$removed" | head -n 50 | sg_clean; fi
+    if [[ -n "$meta"    ]]; then rc=2; ui_warn "Permission/ownership changes (mode uid gid path):"; sed 's/^/     /' <<<"$meta" | sg_clean; fi
     if (( rc == 0 )); then ui_ok "No changes since baseline"
     else ui_hint "After legitimate changes (e.g. apt upgrade) re-create the baseline."
          ui_hint "Package files can be verified with: dpkg --verify"; fi
@@ -1662,13 +1768,13 @@ ssh_lookup_ip() {
 
 ssh_sessions() {
     ui_section "Currently logged in"
-    who -u 2>/dev/null | sed 's/^/  /'
+    who -u 2>/dev/null | sg_clean | sed 's/^/  /'
     ui_section "Last logins (wtmp)"
-    if has_cmd last; then last -n 15 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+    if has_cmd last; then last -n 15 -w -a 2>/dev/null | grep -v '^$' | sg_clean | sed 's/^/  /'
     else ui_info "'last' not available"; fi
     if sg_is_root && has_cmd lastb; then
         ui_section "Last failed logins (btmp)"
-        lastb -n 10 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+        lastb -n 10 -w -a 2>/dev/null | grep -v '^$' | sg_clean | sed 's/^/  /'
     fi
 }
 
@@ -1801,7 +1907,7 @@ f2b_check_ip() {
         fi
     done
     (( found )) || ui_ok "$UI_INPUT is not banned"
-    [[ -r /var/log/fail2ban.log ]] && { ui_section "History"; grep -F -- " $UI_INPUT" /var/log/fail2ban.log | tail -n 10 | sed 's/^/  /'; }
+    [[ -r /var/log/fail2ban.log ]] && { ui_section "History"; grep -F -- " $UI_INPUT" /var/log/fail2ban.log | tail -n 10 | sg_clean | sed 's/^/  /'; }
 }
 
 f2b_activity() {
@@ -1809,7 +1915,7 @@ f2b_activity() {
     sg_need_root || return
     [[ -r "$log" ]] || { ui_info "No $log"; return; }
     ui_section "Recent fail2ban actions"
-    grep -E 'NOTICE +\[[^]]+\] +(Restore )?(Ban|Unban) ' "$log" | tail -n 30 | awk '{
+    grep -E 'NOTICE +\[[^]]+\] +(Restore )?(Ban|Unban) ' "$log" | tail -n 30 | sg_clean | awk '{
         jail=""; act=""; for(i=3;i<=NF;i++) if ($i ~ /^\[.+\]$/) { jail=$i; act=$(i+1); break }
         printf "  %s %s  %-8s %-12s %s\n", $1, substr($2,1,8), act, jail, $NF }' |
         sed -e "s/ Ban /${C_RED} Ban ${C_RESET}/" -e "s/ Unban /${C_GREEN} Unban ${C_RESET}/"
@@ -1838,7 +1944,8 @@ f2b_install() {
     ui_prompt "Max failures before ban" "5"; maxretry="$UI_INPUT"
     valid_int "$maxretry" && (( maxretry >= 2 && maxretry <= 20 )) || maxretry=5
     ui_prompt "Extra IPs/CIDRs to never ban (space separated, optional)" ""
-    local x; for x in $UI_INPUT; do valid_cidr "$x" && ignore+=" $x" || ui_warn "Skipping invalid entry: $x"; done
+    local x words=(); sg_words words "$UI_INPUT"
+    for x in "${words[@]}"; do valid_cidr "$x" && ignore+=" $x" || ui_warn "Skipping invalid entry: $x"; done
 
     local conf
     conf=$(cat <<EOF
@@ -1996,8 +2103,20 @@ upd_run_apt() {  # upd_run_apt "description" apt-get args...
     local log rc; log=$(upd_apt_log)
     sg_audit "apt start: $desc"
     ui_info "Running: $* (log: $log)"
-    sg_low "$@" 2>&1 | tee "$log" | grep --line-buffered -E '^(Setting up|Unpacking|Removing|Get:[0-9]+|E:|W:)' | cut -c1-$(( $(ui_width) - 4 )) | sed 's/^/   /'
-    rc=${PIPESTATUS[0]}
+    [[ -z "${TMUX:-}${STY:-}" && -n "${SSH_CONNECTION:-}$(sg_my_ip)" ]] &&
+        ui_hint "Over SSH: the update keeps running even if your connection drops."
+    # apt/dpkg must never be killed half-way (broken packages). Run it detached
+    # from the terminal: it ignores Ctrl+C / hang-up and writes only to the log.
+    ( trap '' INT HUP PIPE QUIT; sg_low "$@" < /dev/null > "$log" 2>&1; echo "$?" > "$log.rc" ) &
+    local pid=$!
+    trap 'printf "\n"; ui_warn "Ctrl+C ignored: interrupting apt can break dpkg. It continues in the background (log: $log)."' INT
+    tail -n +1 --pid="$pid" -f -- "$log" 2>/dev/null |
+        grep --line-buffered -E '^(Setting up|Unpacking|Removing|Get:[0-9]+|E:|W:)' |
+        awk -v w=$(( $(ui_width) - 4 )) '{print "   " substr($0, 1, w); fflush()}'
+    wait "$pid" 2>/dev/null
+    trap 'echo; exit 130' INT
+    rc=$(cat -- "$log.rc" 2>/dev/null); rm -f -- "$log.rc"
+    valid_int "${rc:-x}" || rc=1
     sg_unlock
     rm -f -- "$SG_STATE_DIR/updates.cache"
     if (( rc == 0 )); then ui_ok "$desc completed"; sg_audit "apt ok: $desc"
@@ -2134,8 +2253,8 @@ upd_pkg_search() {
 upd_install_pkg() {
     sg_need_root || return
     ui_prompt "Package(s) to install (space separated)" || return
-    local p pk=()
-    for p in $UI_INPUT; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] && pk+=("$p") || ui_warn "Skipping invalid name: $p"; done
+    local p pk=() words=(); sg_words words "$UI_INPUT"
+    for p in "${words[@]}"; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] && pk+=("$p") || ui_warn "Skipping invalid name: $p"; done
     (( ${#pk[@]} )) || return
     apt-get -s install "${pk[@]}" 2>&1 | grep -E '^(Inst|E:)' | sed 's/^/  /' | head -n 30
     ui_confirm "Install: ${pk[*]}?" || return
@@ -2228,7 +2347,7 @@ svc_list_failed() {
     { printf 'UNIT\tLOAD\tACTIVE\tSUB\n'; awk '{printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}' <<<"$f"; } | ui_table
     if sg_is_root && ui_confirm "Show last log lines for each failed unit?"; then
         local u; for u in $(awk '{print $1}' <<<"$f"); do
-            ui_section "$u"; journalctl -u "$u" -n 8 --no-pager -q 2>/dev/null | sed 's/^/  /'
+            ui_section "$u"; journalctl -u "$u" -n 8 --no-pager -q 2>/dev/null | sg_clean | sed 's/^/  /'
         done
     fi
     if sg_is_root && ui_confirm "Reset failed state (systemctl reset-failed)?"; then
@@ -2245,14 +2364,14 @@ svc_enabled() {
 svc_status() {
     svc_need || return
     svc_ask_unit || return
-    systemctl status --no-pager -n 15 -- "$SVC_UNIT" 2>&1 | sed 's/^/  /'
+    systemctl status --no-pager -n 15 -- "$SVC_UNIT" 2>&1 | sg_clean | sed 's/^/  /'
 }
 
 svc_logs() {
     svc_need || return
     svc_ask_unit || return
     ui_prompt "Lines" 50; valid_int "$UI_INPUT" || UI_INPUT=50
-    journalctl -u "$SVC_UNIT" -n "$UI_INPUT" --no-pager -q 2>&1 | ui_page
+    journalctl -u "$SVC_UNIT" -n "$UI_INPUT" --no-pager -q 2>&1 | sg_clean | ui_page
 }
 
 svc_action() {
@@ -2280,7 +2399,7 @@ svc_action() {
         ui_ok "systemctl $act $u: done"; sg_audit "systemctl $act $u"
     else
         ui_fail "systemctl $act $u failed"
-        journalctl -u "$u" -n 10 --no-pager -q 2>/dev/null | sed 's/^/   /'
+        journalctl -u "$u" -n 10 --no-pager -q 2>/dev/null | sg_clean | sed 's/^/   /'
     fi
     ui_kv "Now" "$(systemctl is-active -- "$u" 2>/dev/null)"
 }
@@ -2382,13 +2501,13 @@ net_test() {
     ui_prompt "Host or IP" "1.1.1.1" || return
     host="$UI_INPUT"; valid_hostname "$host" || { ui_fail "Invalid host"; return; }
     case "$c" in
-        1) ping -c 4 -W 2 -- "$host" 2>&1 | sed 's/^/  /' ;;
+        1) ping -c 4 -W 2 -- "$host" 2>&1 | sg_clean | sed 's/^/  /' ;;
         2) getent ahosts "$host" | awk '{print "  "$1}' | sort -u ;;
         3) ui_prompt "Port" 443 || return; port="$UI_INPUT"; valid_port "$port" || { ui_fail "Invalid port"; return; }
            if timeout 4 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then ui_ok "$host:$port is reachable"
            else ui_fail "$host:$port is NOT reachable"; fi ;;
-        4) if has_cmd tracepath; then tracepath -m 20 -- "$host" 2>&1 | sed 's/^/  /'
-           elif has_cmd traceroute; then traceroute -m 20 -- "$host" 2>&1 | sed 's/^/  /'
+        4) if has_cmd tracepath; then tracepath -m 20 -- "$host" 2>&1 | sg_clean | sed 's/^/  /'
+           elif has_cmd traceroute; then traceroute -m 20 -- "$host" 2>&1 | sg_clean | sed 's/^/  /'
            else ui_info "Install 'iputils-tracepath' for this feature"; fi ;;
     esac
 }
@@ -2489,7 +2608,8 @@ fw_setup() {
     [[ -n "$me" ]] && ui_info "Your current IP: $me"
     ui_confirm "Also allow HTTP/HTTPS (80, 443)?" && extra+=(80/tcp 443/tcp)
     ui_prompt "Other ports to allow (space separated, e.g. 51820/udp)" ""
-    for p in $UI_INPUT; do
+    local words=(); sg_words words "$UI_INPUT"
+    for p in "${words[@]}"; do
         if [[ "$p" =~ ^([0-9]+)(/(tcp|udp))?$ ]] && valid_port "${BASH_REMATCH[1]}"; then extra+=("$p"); else ui_warn "Skipping invalid: $p"; fi
     done
     ui_section "Plan"
@@ -2597,39 +2717,69 @@ usr_ask() {
 usr_keys() {
     usr_ask || return
     local home f; home=$(getent passwd "$USR_NAME" | cut -d: -f6); f="$home/.ssh/authorized_keys"
-    if [[ ! -r "$f" ]]; then ui_info "No readable $f"; return; fi
+    [[ -L "$f" || -L "$home/.ssh" ]] && ui_warn "SECURITY: $f (or ~/.ssh) is a symlink"
+    if ! usr_as "$USR_NAME" test -r "$f" 2>/dev/null; then ui_info "No readable $f"; return; fi
     ui_section "Authorized keys for $USR_NAME"
     local n=0 line fp
     while IFS= read -r line; do
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
         n=$((n+1))
         fp=$(ssh-keygen -lf /dev/stdin <<<"$line" 2>/dev/null) || fp="(unparseable entry)"
-        printf '  %s%2d)%s %s\n' "$C_CYAN" "$n" "$C_RESET" "$fp"
-        [[ "$line" == *'command="'* || "$line" == *'from="'* ]] && printf '      %soptions: %s%s\n' "$C_GRAY" "${line%% ssh-*}" "$C_RESET"
-    done < "$f"
+        printf '  %s%2d)%s %s\n' "$C_CYAN" "$n" "$C_RESET" "$(sg_cleanstr "$fp")"
+        [[ "$line" == *'command="'* || "$line" == *'from="'* ]] && printf '      %soptions: %s%s\n' "$C_GRAY" "$(sg_cleanstr "${line%% ssh-*}")" "$C_RESET"
+    done < <(usr_as "$USR_NAME" cat -- "$f" 2>/dev/null)
     (( n == 0 )) && ui_info "File is empty"
     ui_kv "Permissions" "$(stat -c '%a %U:%G' -- "$home/.ssh") (.ssh)  $(stat -c '%a %U:%G' -- "$f") (authorized_keys)"
+}
+
+# Validate an OpenSSH public key. Echoes its fingerprint on success.
+usr_valid_pubkey() {
+    local key="$1"
+    [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+(\ [^[:cntrl:]]*)?$ ]] || return 1
+    [[ "$key" == *PRIVATE* ]] && return 1
+    ssh-keygen -lf /dev/stdin <<<"$key" 2>/dev/null
+}
+
+# Run a command as another user (never write into user-owned paths as root:
+# a symlink planted by the user could redirect the write to /etc/shadow etc.)
+usr_as() {
+    local u="$1"; shift
+    if has_cmd runuser; then runuser -u "$u" -- "$@"
+    elif has_cmd setpriv; then setpriv --reuid="$u" --regid="$(id -g -- "$u")" --init-groups -- "$@"
+    else ui_fail "runuser/setpriv not available"; return 1; fi
+}
+
+# usr_install_key <user> <key>   - safe against symlink/ownership attacks
+usr_install_key() {
+    local u="$1" key="$2" home fp
+    fp=$(usr_valid_pubkey "$key") || { ui_fail "That is not a valid OpenSSH PUBLIC key"; return 1; }
+    home=$(getent passwd "$u" | cut -d: -f6)
+    [[ -n "$home" && -d "$home" ]] || { ui_fail "Home directory of $u not found"; return 1; }
+    local p
+    for p in "$home/.ssh" "$home/.ssh/authorized_keys"; do
+        if [[ -L "$p" ]]; then ui_fail "SECURITY: $p is a symlink - refusing (possible attack)"; sg_audit "refused key install, symlink: $p"; return 1; fi
+        if [[ -e "$p" && "$(stat -c %U -- "$p")" != "$u" ]]; then ui_fail "SECURITY: $p is not owned by $u - refusing"; return 1; fi
+    done
+    if [[ "$key" == ssh-rsa* ]] && (( $(awk '{print $1}' <<<"$fp") < 3072 )); then
+        ui_warn "RSA key shorter than 3072 bits; ed25519 is recommended."
+    fi
+    if usr_as "$u" grep -qsF -- "$(awk '{print $2}' <<<"$key")" "$home/.ssh/authorized_keys"; then
+        ui_info "Key already present for $u"; return 0
+    fi
+    # The write happens with the user's own privileges.
+    if printf '%s\n' "$key" | usr_as "$u" sh -c 'umask 077; mkdir -p -- "$1" && chmod 700 -- "$1" && cat >> "$1/authorized_keys" && chmod 600 -- "$1/authorized_keys"' _ "$home/.ssh"; then
+        ui_ok "Key added for $u: $fp"
+        sg_audit "ssh key added user=$u fp=$(awk '{print $2}' <<<"$fp")"
+    else
+        ui_fail "Could not write $home/.ssh/authorized_keys"; return 1
+    fi
 }
 
 usr_add_key() {
     sg_need_root || return
     usr_ask || return
     ui_prompt "Paste the PUBLIC key (ssh-ed25519 AAAA... comment)" || return
-    local key="$UI_INPUT" home grp
-    [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+(\ .*)?$ ]] ||
-        { ui_fail "That does not look like an OpenSSH public key"; return; }
-    [[ "$key" == *PRIVATE* ]] && { ui_fail "Never paste private keys!"; return; }
-    ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || { ui_fail "Invalid key"; return; }
-    [[ "$key" == ssh-rsa* ]] && (( $(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $1}') < 3072 )) && ui_warn "RSA key shorter than 3072 bits; ed25519 recommended."
-    home=$(getent passwd "$USR_NAME" | cut -d: -f6); grp=$(id -gn -- "$USR_NAME")
-    install -d -m 700 -o "$USR_NAME" -g "$grp" -- "$home/.ssh"
-    if [[ -f "$home/.ssh/authorized_keys" ]] && grep -qF -- "$(awk '{print $2}' <<<"$key")" "$home/.ssh/authorized_keys"; then
-        ui_info "Key already present"; return
-    fi
-    printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
-    chown "$USR_NAME:$grp" -- "$home/.ssh/authorized_keys"; chmod 600 -- "$home/.ssh/authorized_keys"
-    ui_ok "Key added for $USR_NAME: $(ssh-keygen -lf /dev/stdin <<<"$key")"
-    sg_audit "ssh key added user=$USR_NAME fp=$(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $2}')"
+    usr_install_key "$USR_NAME" "$UI_INPUT"
 }
 
 usr_lock() {
@@ -2673,15 +2823,7 @@ usr_add_admin() {
     USR_NAME="$u"
     ui_prompt "Paste PUBLIC key (or leave empty to skip)" "" || return
     if [[ -n "$UI_INPUT" ]]; then
-        local key="$UI_INPUT"
-        if ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 && [[ "$key" != *PRIVATE* ]]; then
-            install -d -m 700 -o "$u" -g "$u" -- "/home/$u/.ssh"
-            printf '%s\n' "$key" > "/home/$u/.ssh/authorized_keys"
-            chown "$u:$u" "/home/$u/.ssh/authorized_keys"; chmod 600 "/home/$u/.ssh/authorized_keys"
-            ui_ok "Key installed"; sg_audit "ssh key added user=$u"
-        else
-            ui_fail "Invalid public key - add it later via 'Add SSH key'"
-        fi
+        usr_install_key "$u" "$UI_INPUT" || ui_hint "Add it later via 'Add SSH key to a user'."
     fi
 }
 
@@ -2700,7 +2842,7 @@ usr_menu() {
         case "$UI_CHOICE" in
             1) usr_list ;;
             2) usr_sudoers | ui_page ;;
-            3) w 2>/dev/null | sed 's/^/  /' ;;
+            3) w 2>/dev/null | sg_clean | sed 's/^/  /' ;;
             4) usr_keys ;;
             5) usr_add_key ;;
             6) usr_lock ;;
@@ -2774,13 +2916,13 @@ fs_inspect() {
     ui_prompt "File or directory path" || return
     local p="$UI_INPUT"
     [[ -e "$p" && "$p" != *$'\n'* ]] || { ui_fail "Path not found"; return; }
-    ui_section "$p"
-    stat -- "$p" | sed 's/^/  /'
-    has_cmd getfacl && getfacl -p -- "$p" 2>/dev/null | grep -vE '^#|^$' | sed 's/^/  acl: /'
-    has_cmd lsattr && [[ -f "$p" || -d "$p" ]] && lsattr -d -- "$p" 2>/dev/null | sed 's/^/  attr: /'
+    ui_section "$(sg_cleanstr "$p")"
+    stat -- "$p" | sg_clean | sed 's/^/  /'
+    has_cmd getfacl && getfacl -p -- "$p" 2>/dev/null | grep -vE '^#|^$' | sg_clean | sed 's/^/  acl: /'
+    has_cmd lsattr && [[ -f "$p" || -d "$p" ]] && lsattr -d -- "$p" 2>/dev/null | sg_clean | sed 's/^/  attr: /'
     [[ -f "$p" ]] && has_cmd file && ui_kv "Type" "$(file -b -- "$p")"
     [[ -f "$p" ]] && has_cmd dpkg && ui_kv "Package" "$(dpkg -S -- "$p" 2>/dev/null | cut -d: -f1 || echo 'not from a package')"
-    if [[ -d "$p" ]]; then ui_section "Contents"; ls -lah --group-directories-first -- "$p" | head -n 40 | sed 's/^/  /'; fi
+    if [[ -d "$p" ]]; then ui_section "Contents"; ls -lah --group-directories-first -- "$p" | head -n 40 | sg_clean | sed 's/^/  /'; fi
 }
 
 fs_cleanup() {
@@ -2799,8 +2941,8 @@ fs_cleanup() {
     has_cmd snap && ui_kv "6) Old snap revisions" "$(snap list --all 2>/dev/null | awk '/disabled/' | grep -c .) revision(s)"
     has_cmd docker && ui_kv "7) Docker" "$(docker system df 2>/dev/null | awk 'NR>1{print $1": "$NF}' | tr '\n' ' ')"
     ui_prompt "Clean which items (e.g. 1 2 3, empty = none)" "" || return
-    local i
-    for i in $UI_INPUT; do
+    local i items=(); sg_words items "$UI_INPUT"
+    for i in "${items[@]}"; do
         case "$i" in
             1) apt-get clean && ui_ok "APT cache cleaned" ;;
             2) ui_prompt "Keep journal size" "200M"; [[ "$UI_INPUT" =~ ^[0-9]+[KMG]$ ]] || UI_INPUT=200M
@@ -2887,10 +3029,10 @@ src_by_name() {
     fs_ask_dir "Search in directory" "/" || return
     ui_section "Files matching '$pat' in $FS_DIR (max $SG_MAX_RESULTS)"
     if has_cmd plocate && [[ "$pat" != */* ]] && ui_confirm "Use fast 'locate' index (may be up to a day old)?"; then
-        plocate -i -l "$SG_MAX_RESULTS" -- "$pat" 2>/dev/null | grep -F -- "$FS_DIR" | sed 's/^/  /'
+        plocate -i -l "$SG_MAX_RESULTS" -- "$pat" 2>/dev/null | grep -F -- "$FS_DIR" | sg_clean | sed 's/^/  /'
         return
     fi
-    sg_low find "$FS_DIR" -xdev -iname "$pat" -printf '%TY-%Tm-%Td\t%s\t%p\n' 2>/dev/null | src_limit |
+    sg_low find "$FS_DIR" -xdev -iname "$pat" -printf '%TY-%Tm-%Td\t%s\t%p\n' 2>/dev/null | src_limit | sg_clean |
         while IFS=$'\t' read -r d s p; do printf '  %s  %8s  %s\n' "$d" "$(human_bytes "$s")" "$p"; done
 }
 
@@ -2906,7 +3048,7 @@ src_content() {
     # skip binaries and files > 10MB to protect a small server
     sg_low find "$FS_DIR" -xdev -type f -size -10M -print0 2>/dev/null |
         sg_low xargs -0 -r grep -I -n -s -H --color=never "$mode" "${ci[@]}" -m 3 -e "$pat" -- 2>/dev/null |
-        src_limit | awk -v c="$C_CYAN" -v r="$C_RESET" -F: '{f=$1; l=$2; $1=""; $2=""; t=substr($0,3); printf "  %s%s:%s%s  %s\n", c, f, l, r, substr(t,1,120)}' | ui_page
+        src_limit | sg_clean | awk -v c="$C_CYAN" -v r="$C_RESET" -F: '{f=$1; l=$2; $1=""; $2=""; t=substr($0,3); printf "  %s%s:%s%s  %s\n", c, f, l, r, substr(t,1,120)}' | ui_page
 }
 
 src_logs() {
@@ -2923,12 +3065,12 @@ src_logs() {
     {
     if [[ "$w" == 1 || "$w" == 3 ]] && has_cmd journalctl; then
         ui_section "Journal"
-        journalctl --no-pager -q -o short-iso "${since[@]}" -g "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | sed 's/^/  /'
+        journalctl --no-pager -q -o short-iso "${since[@]}" -g "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | sg_clean | sed 's/^/  /'
     fi
     if [[ "$w" == 2 || "$w" == 3 ]]; then
         ui_section "/var/log"
         sg_low find /var/log -xdev -type f -readable \( -name '*.log' -o -name '*.log.[0-9]*' -o -name 'syslog*' -o -name 'messages*' -o -name 'auth.log*' -o -name 'kern.log*' \) -print0 2>/dev/null |
-            sg_low xargs -0 -r zgrep -H -F -i -s -- "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | cut -c1-200 | sed 's/^/  /'
+            sg_low xargs -0 -r zgrep -H -F -i -s -- "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | cut -c1-200 | sg_clean | sed 's/^/  /'
     fi
     } | ui_page
 }
@@ -2947,7 +3089,7 @@ src_by_attr() {
         *) return ;;
     esac
     ui_section "Results (max $SG_MAX_RESULTS)"
-    sg_low find "$FS_DIR" -xdev -type f "${args[@]}" -printf '%m\t%u:%g\t%s\t%p\n' 2>/dev/null | src_limit |
+    sg_low find "$FS_DIR" -xdev -type f "${args[@]}" -printf '%m\t%u:%g\t%s\t%p\n' 2>/dev/null | src_limit | sg_clean |
         while IFS=$'\t' read -r m o s p; do printf '  %4s  %-16s %8s  %s\n' "$m" "$o" "$(human_bytes "$s")" "$p"; done | ui_page
 }
 
@@ -2955,13 +3097,13 @@ src_package() {
     ui_menu "Package search" "1|Which package owns a file" "2|Which package provides a command" "3|Files installed by a package"
     case "$UI_CHOICE" in
         1) ui_prompt "Full file path" || return; valid_pattern "$UI_INPUT" || return
-           dpkg -S -- "$UI_INPUT" 2>&1 | sed 's/^/  /' ;;
+           dpkg -S -- "$UI_INPUT" 2>&1 | sg_clean | sed 's/^/  /' ;;
         2) ui_prompt "Command name" || return; [[ "$UI_INPUT" =~ ^[A-Za-z0-9._+-]+$ ]] || { ui_fail "Invalid"; return; }
            local p; p=$(command -v -- "$UI_INPUT")
            if [[ -n "$p" ]]; then ui_kv "Path" "$p"; dpkg -S -- "$(readlink -f -- "$p")" 2>/dev/null | sed 's/^/  /'
            else ui_info "Not installed."; [[ -x /usr/lib/command-not-found ]] && /usr/lib/command-not-found -- "$UI_INPUT" 2>&1 | sed 's/^/  /'; fi ;;
         3) ui_prompt "Package name" || return; [[ "$UI_INPUT" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] || { ui_fail "Invalid"; return; }
-           dpkg -L -- "$UI_INPUT" 2>&1 | ui_page ;;
+           dpkg -L -- "$UI_INPUT" 2>&1 | sg_clean | ui_page ;;
     esac
 }
 
@@ -2993,11 +3135,11 @@ src_menu() {
 log_errors() {
     ui_section "Errors since last boot (priority err and above)"
     if has_cmd journalctl && journalctl -q -n1 >/dev/null 2>&1; then
-        journalctl -b -p err --no-pager -q -o short-iso 2>/dev/null | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+        journalctl -b -p err --no-pager -q -o short-iso 2>/dev/null | tail -n 60 | cut -c1-200 | sg_clean | sed 's/^/  /'
         ui_section "Most frequent error sources"
-        journalctl -b -p err --no-pager -q -o short 2>/dev/null | awk '{s=$5; sub(/\[.*$/,"",s); sub(/:$/,"",s); c[s]++} END{for(k in c) print c[k], k}' | sort -rn | head -n 8 | sed 's/^/  /'
+        journalctl -b -p err --no-pager -q -o short 2>/dev/null | awk '{s=$5; sub(/\[.*$/,"",s); sub(/:$/,"",s); c[s]++} END{for(k in c) print c[k], k}' | sort -rn | head -n 8 | sg_clean | sed 's/^/  /'
     elif [[ -r /var/log/syslog ]]; then
-        grep -iE 'error|fail|critical' /var/log/syslog | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+        grep -iE 'error|fail|critical' /var/log/syslog | tail -n 60 | cut -c1-200 | sg_clean | sed 's/^/  /'
     else
         ui_info "No accessible system log (try sudo)"
     fi
@@ -3006,9 +3148,9 @@ log_errors() {
 log_kernel() {
     ui_section "Kernel warnings & errors"
     if has_cmd journalctl && journalctl -k -q -n1 >/dev/null 2>&1; then
-        journalctl -k -b -p warning --no-pager -q -o short-iso 2>/dev/null | tail -n 50 | cut -c1-200 | sed 's/^/  /'
+        journalctl -k -b -p warning --no-pager -q -o short-iso 2>/dev/null | tail -n 50 | cut -c1-200 | sg_clean | sed 's/^/  /'
     else
-        dmesg -T --level=err,warn 2>/dev/null | tail -n 50 | sed 's/^/  /' || ui_info "dmesg restricted (try sudo)"
+        dmesg -T --level=err,warn 2>/dev/null | tail -n 50 | sg_clean | sed 's/^/  /' || ui_info "dmesg restricted (try sudo)"
     fi
 }
 
@@ -3058,9 +3200,9 @@ log_tail() {
     ui_info "Following $LOG_PICK - press Ctrl+C to stop"
     trap 'true' INT
     if [[ -n "$hl" ]] && valid_pattern "$hl"; then
-        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | grep --line-buffered --color=always -i -F -e "$hl" -e ''
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | sg_clean | grep --line-buffered --color=always -i -F -e "$hl" -e ''
     else
-        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | sg_clean
     fi
     trap - INT
     echo
@@ -3069,7 +3211,7 @@ log_tail() {
 log_view() {
     log_choose_file || return
     ui_prompt "Number of lines" 200; valid_int "$UI_INPUT" || UI_INPUT=200
-    tail -n "$UI_INPUT" -- "$LOG_PICK" | ui_page
+    tail -n "$UI_INPUT" -- "$LOG_PICK" | sg_clean | ui_page
 }
 
 log_journal_space() {
@@ -3111,7 +3253,7 @@ log_menu() {
             5) log_tail ;;
             6) log_journal_space ;;
             7) log_boots ;;
-            8) tail -n 100 -- "$SG_LOG_FILE" 2>/dev/null | ui_page ;;
+            8) tail -n 100 -- "$SG_LOG_FILE" 2>/dev/null | sg_clean | ui_page ;;
             0|q|Q) return ;;
             *) ui_warn "Invalid option" ;;
         esac
@@ -3464,12 +3606,12 @@ sg_cli() {
             [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard find <pattern> [dir]"; return 64; }
             local d; d=$(valid_dir "${2:-/}") || { ui_err "Invalid directory"; return 64; }
             local res; res=$(sg_low find "$d" -xdev -iname "$1" 2>/dev/null | head -n "$SG_MAX_RESULTS")
-            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+            [[ -n "$res" ]] && printf '%s\n' "$res" | sg_clean ;;
         grep)
             [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard grep <text> [dir]"; return 64; }
             local d; d=$(valid_dir "${2:-/etc}") || { ui_err "Invalid directory"; return 64; }
             local res; res=$(sg_low grep -rIlsF --exclude-dir={proc,sys,dev,run} -e "$1" -- "$d" 2>/dev/null | head -n "$SG_MAX_RESULTS")
-            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+            [[ -n "$res" ]] && printf '%s\n' "$res" | sg_clean ;;
         integrity)
             case "${1:-check}" in
                 init)  integrity_init ;;
@@ -3503,4 +3645,4 @@ main() {
 }
 
 # Allow sourcing for tests without starting the UI.
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit $?; fi

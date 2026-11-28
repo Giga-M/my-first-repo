@@ -100,8 +100,13 @@ srvguard report --quiet         # for cron; summary goes to syslog
 - **The config is parsed, never sourced.** Only whitelisted keys with validated values are accepted, and the file is ignored if it isn't root-owned or is group/world-writable.
 - **Every user input is validated** (IP/CIDR, port, unit, username, path, pattern) and passed as data (`--`, `-e`). There is no `eval` and nothing is built into a shell string.
 - **Fixed `PATH`**, a sanitised environment and non-interactive apt (`--force-confold` keeps your config files).
-- **It refuses to run as root if its own files are world-writable.** The installer sets them `root:root 755/644`.
-- **Anti-lockout everywhere**: SSH hardening checks keys and sudo first, UFW always keeps SSH open, fail2ban whitelists your IP, the tool won't ban your IP, and it asks for a typed confirmation before denying or deleting SSH rules, stopping `ssh`, or locking your own account.
+- **It refuses to run as root unless its code is root-owned and not group/world-writable.** A user-writable script run as root could be edited by that user mid-run. The only exception is `install` from the uploaded copy. The installer sets files to `root:root 755/644`.
+- **Hostile environment is neutralised**: shell functions imported from the environment are dropped (an exported `grep()` cannot shadow `grep`). `LD_PRELOAD`, `PYTHONPATH`, `LESSOPEN` and similar are removed. Pagers run with `LESSSECURE=1` (no shell escapes). The locale is fixed, so validation regexes behave the same everywhere. Test hooks (`SG_AUTH_LOG`, ...) are ignored for root.
+- **Never writes into user-controlled paths as root**: SSH keys are installed *as the target user* (`runuser`), and symlinked `~/.ssh` or `authorized_keys` files are refused. This prevents the classic "symlink to /etc/shadow" privilege escalation.
+- **Untrusted text is sanitised before display**: file names, log lines, process arguments and file contents have their control characters replaced. A file named with terminal escape codes cannot rewrite your terminal, clipboard or output.
+- **Updates can't be broken by a dropped SSH session**: apt/dpkg runs detached and ignores Ctrl+C and hang-up, writing to a log, so it always finishes cleanly.
+- **User input is never glob-expanded** (`*` stays `*`), so file names in the current directory can't become package names or ports.
+- **Anti-lockout everywhere**: SSH hardening only disables root login after verifying the admin can log in (key or password, account not locked, allowed by `AllowUsers`) **and** can actually use sudo (a sudo rule plus a password or NOPASSWD), UFW always keeps SSH open, fail2ban whitelists your IP, the tool won't ban your IP, and it asks for a typed confirmation before denying or deleting SSH rules, stopping `ssh`, or locking your own account.
 - **Changes are backed up, validated (`sshd -t`, `fail2ban-client -t`), applied atomically and rolled back** on failure.
 - **Audit trail**: every change is logged to `/var/log/srvguard/actions.log` (mode 700 dir) **and** syslog (`authpriv`).
 - **Lock file** prevents two runs from changing state at the same time. The tool also waits for dpkg locks (unattended-upgrades).
@@ -117,10 +122,10 @@ srvguard report --quiet         # for cron; summary goes to syslog
 ## Testing
 
 ```bash
-sudo bash srvguard/tests/run_tests.sh   # 119 checks as root (104 as a normal user)
+sudo bash srvguard/tests/run_tests.sh   # 134 checks as root (112 as a normal user)
 ```
 
-The suite covers shellcheck, syntax, validators, **config-injection tests**, the SSH parser (ISO and legacy syslog formats, `message repeated`, IPv6, `sshd-session`, malicious usernames), table rendering, CLI exit codes, scripted runs of every menu, integrity detection, reports, locking, and the self-check. GitHub Actions runs it on Ubuntu 24.04 for every push.
+The suite covers shellcheck, syntax, validators, **config-injection tests**, **security regressions** (symlink attack on key install, terminal-escape injection, exported-function hijack, env injection, glob expansion, refusal of non-root-owned code), the SSH parser (ISO and legacy syslog formats, `message repeated`, IPv6, `sshd-session`, malicious usernames), table rendering, CLI exit codes, scripted runs of every menu, integrity detection, reports, locking, and the self-check. GitHub Actions runs it on Ubuntu 24.04 for every push.
 
 ## Project layout
 
