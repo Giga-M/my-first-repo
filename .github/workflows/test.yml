@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install test tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck mawk gawk
       - name: Run test-suite as root
         run: sudo bash srvguard/tests/run_tests.sh
       - name: Run test-suite as regular user
@@ -25,3 +25,10 @@ jobs:
           diff <(grep -v '^# ===== single-file build' /tmp/committed) <(grep -v '^# ===== single-file build' dist/srvguard) \
             || { echo "dist/srvguard is stale: run ./build.sh and commit"; exit 1; }
           sudo SG_BIN="$PWD/dist/srvguard" bash srvguard/tests/run_tests.sh
+      - name: Every menu option, with mawk and with gawk as "awk"
+        run: |
+          for a in mawk gawk; do
+            sudo update-alternatives --set awk /usr/bin/$a
+            echo "== awk -> $a =="
+            sudo bash srvguard/tests/menu_sweep.sh
+          done

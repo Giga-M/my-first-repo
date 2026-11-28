@@ -124,7 +124,7 @@ ssh_reset; unset SG_AUTH_LOG
 # ---------------------------------------------------------------------------
 section "Hardening regressions"
 # user input with '*' must not be glob-expanded into file names
-( cd /etc && sg_words _w '* nginx' && [[ "${_w[0]}" == '*' && ${#_w[@]} == 2 ]] ) && ok "no glob expansion of user input" || bad "glob expansion of user input"
+_w=(); ( cd /etc && sg_words _w '* nginx' && [[ "${_w[0]}" == '*' && ${#_w[@]} == 2 ]] ) && ok "no glob expansion of user input" || bad "glob expansion of user input"
 # terminal escape sequences from untrusted data are neutralised
 eq "sg_clean strips ESC/BEL"    "$(printf 'a\e]0;x\ab\n' | sg_clean)" "a?]0;x?b"
 eq "sg_cleanstr strips newline" "$(sg_cleanstr $'a\nb\e')" "a?b?"
@@ -153,6 +153,19 @@ check "confirm yes"   bash -c "source '$SG'; ui_init; ui_confirm q <<<'y'"
 check_not "confirm default no" bash -c "source '$SG'; ui_init; ui_confirm q <<<''"
 check_not "confirm_word wrong" bash -c "source '$SG'; ui_init; ui_confirm_word q yes <<<'y'"
 
+# Ubuntu ships mawk, but many servers have gawk as "awk": test both.
+for impl in mawk gawk; do
+    command -v "$impl" >/dev/null || { printf '  SKIP %s not installed\n' "$impl"; continue; }
+    shim="$TMPD/awk-$impl"; mkdir -p "$shim"; ln -sf "$(command -v "$impl")" "$shim/awk"
+    out=$(PATH="$shim:$PATH"; printf 'SVC\tMEM\n\u2588x\t5M\nssh.service\t31M\n' | ui_table 2>&1)
+    l3=$(sed -n 3p <<<"$out"); l4=$(sed -n 4p <<<"$out"); p3=${l3%%5M*}; p4=${l4%%31M*}   # character positions
+    if [[ "$out" != *"awk:"* && -n "$l3" && ${#p3} -eq ${#p4} ]]; then
+        ok "ui_table works with $impl (UTF-8 aware alignment)"
+    else bad "ui_table with $impl" "$out"; fi
+    out=$(PATH="$shim:$PATH"; SG_AUTH_LOG="$FIX/auth.log"; ssh_reset; ssh_parse; ssh_attempts | awk -F'\t' '{s+=$4} END{print s}'; ssh_reset)
+    eq "ssh parser with $impl" "$out" "9"
+done
+
 # ---------------------------------------------------------------------------
 section "CLI smoke tests"
 for c in "status" "audit quick" "disk" "ports" "updates list" "version" "help" "f2b status" "find passwd /etc" "grep root /etc"; do
@@ -173,7 +186,7 @@ menu_test() {  # name input function
     local name="$1" input="$2"; shift 2
     local out rc
     out=$(printf '%b' "$input" | timeout 120 bash -c "source '$SG'; sg_harden_env; ui_init; sg_init_dirs; $*" 2>&1); rc=$?
-    if (( rc == 0 )) && ! grep -qiE 'syntax error|unbound variable|command not found|bad substitution' <<<"$out"; then ok "$name"
+    if (( rc == 0 )) && ! grep -qiE 'syntax error|unbound variable|command not found|bad substitution|awk: |fatal:|invalid collation' <<<"$out"; then ok "$name"
     else bad "$name (rc=$rc)" "$(grep -iE 'error|unbound|not found|substitution' <<<"$out" | head -n 3)"; fi
 }
 menu_test "main menu quit"         '0\n' sg_main_menu

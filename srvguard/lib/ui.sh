@@ -134,7 +134,9 @@ ui_meter() {
 # Render tab-separated stdin as an aligned table. First line = header.
 # Pure awk (no dependency on `column`); ANSI codes are ignored for widths.
 ui_table() {
-    sg_clean | awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
+    # LC_ALL=C: byte semantics, so the UTF-8 width trick in vlen() works with
+    # both mawk and gawk (gawk rejects byte ranges in a UTF-8 locale).
+    sg_clean | LC_ALL=C awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
         function vlen(s) { gsub(/\033\[[0-9;]*m/, "", s); gsub(/[\200-\277]/, "", s); return length(s) }
         { rows[NR] = $0; if (NF > nf) nf = NF
           for (i = 1; i <= NF; i++) { l = vlen($i); if (l > w[i]) w[i] = l } }
