@@ -53,7 +53,10 @@ sg_init_dirs() {
         SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-/var/log/srvguard}"
         SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-/var/lib/srvguard}"
     else
-        local base="${XDG_STATE_HOME:-$HOME/.local/state}/srvguard"
+        # $HOME can be unset (minimal shells, services): fall back to passwd.
+        local home="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+        [[ -n "$home" && -d "$home" && -w "$home" ]] || home="${TMPDIR:-/tmp}/srvguard-$(id -u)"
+        local base="${XDG_STATE_HOME:-$home/.local/state}/srvguard"
         SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-$base/log}"
         SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-$base}"
     fi
@@ -122,7 +125,11 @@ sg_self_check() {
         fi
     done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF" "$(dirname -- "$SG_SELF")"
              else find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null; fi)
-    (( bad == 2 )) && exit 1
+    if (( bad == 2 )); then
+        [[ -x /usr/local/bin/srvguard && "$SG_SELF" != /usr/local/bin/srvguard ]] &&
+            ui_err "srvguard is already installed: just run  sudo srvguard"
+        exit 1
+    fi
     return 0
 }
 
