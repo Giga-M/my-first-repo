@@ -392,16 +392,16 @@ security_harden_ssh() {
     ui_section "SSH hardening wizard"
     ui_info "Settings go to $SSH_DROPIN (loaded first, so it overrides cloud-init defaults)."
     ui_info "Keep THIS session open and test a new SSH login before logging out."
-    local admin="${SUDO_USER:-}" keys=0 lines=() pr pa
+    local admin="${SUDO_USER:-}" nkeys=0 lines=() pr pa
     if [[ -z "$admin" || "$admin" == "root" ]]; then
         ui_prompt "Admin (sudo) username you log in with" || return
         admin="$UI_INPUT"
     fi
     valid_username "$admin" && id "$admin" >/dev/null 2>&1 || { ui_fail "User '$admin' does not exist"; return; }
     local ahome; ahome=$(getent passwd "$admin" | cut -d: -f6)
-    [[ -s "$ahome/.ssh/authorized_keys" ]] && keys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$ahome/.ssh/authorized_keys")
+    [[ -s "$ahome/.ssh/authorized_keys" ]] && nkeys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$ahome/.ssh/authorized_keys")
     local is_sudo=0; id -nG "$admin" | grep -qwE 'sudo|admin|wheel' && is_sudo=1
-    ui_kv "Admin user" "$admin (sudo: $([[ $is_sudo == 1 ]] && echo yes || echo NO), ssh keys: $keys)"
+    ui_kv "Admin user" "$admin (sudo: $([[ $is_sudo == 1 ]] && echo yes || echo NO), ssh keys: $nkeys)"
 
     if (( is_sudo )); then
         pr=no
@@ -410,7 +410,7 @@ security_harden_ssh() {
         pr=prohibit-password
     fi
     lines+=("PermitRootLogin $pr")
-    if (( keys > 0 )); then
+    if (( nkeys > 0 )); then
         if ui_confirm "Disable password logins (keys only)? Recommended"; then pa=no; else pa=yes; fi
     else
         ui_warn "No SSH keys for '$admin': password login stays enabled to avoid lock-out."

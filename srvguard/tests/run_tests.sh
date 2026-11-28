@@ -19,7 +19,7 @@ section(){ printf '\n\e[1m== %s ==\e[0m\n' "$1"; }
 
 export SG_DEV=1 NO_COLOR=1 SG_NO_CLEAR=1 SG_NO_PAGER=1 LANG=C.UTF-8 COLUMNS=100
 export SG_LOG_DIR_OVERRIDE="$TMPD/log" SG_STATE_DIR_OVERRIDE="$TMPD/state" SG_CONFIG="$TMPD/none.conf"
-SG="$ROOT/srvguard"
+SG="${SG_BIN:-$ROOT/srvguard}"   # set SG_BIN=dist/srvguard to test the single-file build
 
 # ---------------------------------------------------------------------------
 section "Lint & syntax"
@@ -197,8 +197,12 @@ if [[ $EUID -eq 0 ]]; then
     [[ -n "$bk" ]] && tar tzf "$bk" > "$TMPD/bk.list" && grep -q '^etc/passwd$' "$TMPD/bk.list" && ok "/etc backup created & readable" || bad "/etc backup" "$out"
     [[ -n "$bk" ]] && eq "backup mode 600" "$(stat -c %a "$bk")" "600"
     # self-check refuses world-writable code when root
-    cp -a "$ROOT" "$TMPD/copy"; chmod o+w "$TMPD/copy/modules/system.sh"
-    out=$(SG_DEV=0 "$TMPD/copy/srvguard" version 2>&1); rc=$?
+    if [[ -n "${SG_BIN:-}" ]]; then
+        cp "$SG" "$TMPD/sgcopy"; chmod 777 "$TMPD/sgcopy"; out=$(SG_DEV=0 "$TMPD/sgcopy" version 2>&1); rc=$?
+    else
+        cp -a "$ROOT" "$TMPD/copy"; chmod o+w "$TMPD/copy/modules/system.sh"
+        out=$(SG_DEV=0 "$TMPD/copy/srvguard" version 2>&1); rc=$?
+    fi
     [[ $rc -ne 0 && "$out" == *"world-writable"* ]] && ok "refuses world-writable code as root" || bad "refuses world-writable code" "$out"
 fi
 

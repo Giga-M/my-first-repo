@@ -18,3 +18,10 @@ jobs:
         run: sudo bash srvguard/tests/run_tests.sh
       - name: Run test-suite as regular user
         run: bash srvguard/tests/run_tests.sh
+      - name: Single-file build is up to date and passes the suite
+        run: |
+          cp dist/srvguard /tmp/committed
+          ./build.sh
+          diff <(grep -v '^# ===== single-file build' /tmp/committed) <(grep -v '^# ===== single-file build' dist/srvguard) \
+            || { echo "dist/srvguard is stale: run ./build.sh and commit"; exit 1; }
+          sudo SG_BIN="$PWD/dist/srvguard" bash srvguard/tests/run_tests.sh

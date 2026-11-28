@@ -1,0 +1,3506 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2119,SC2120,SC2015,SC2174  # shared globals across inlined modules
+# ---------------------------------------------------------------------------
+#  srvguard - lightweight server management, security & monitoring toolkit
+#  for Ubuntu servers.  Pure Bash, no runtime dependencies.
+#
+#  Interactive:      sudo srvguard
+#  Non-interactive:  srvguard <command> [args]   (see: srvguard help)
+# ---------------------------------------------------------------------------
+set -o nounset -o pipefail
+
+# Resolve install directory (follows the /usr/local/bin symlink).
+SG_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SG_HOME="$(cd -- "$(dirname -- "$SG_SELF")" && pwd -P)"
+SG_BUNDLED=0
+
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "srvguard requires bash >= 4.4" >&2; exit 1
+fi
+
+# ===== single-file build 2026-11-28 21:15 UTC (commit 5f65ffa) =====
+SG_BUNDLED=1
+
+# ===== lib/ui.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - UI helpers: colors, boxes, bars, tables, menus and prompts.
+# Pure Bash + coreutils. Degrades gracefully to ASCII / no colour when the
+# output is not a terminal, NO_COLOR is set, or the locale is not UTF-8.
+# ---------------------------------------------------------------------------
+
+ui_init() {
+    C_RESET='' C_BOLD='' C_DIM='' C_RED='' C_GREEN='' C_YELLOW=''
+    C_BLUE='' C_MAGENTA='' C_CYAN='' C_WHITE='' C_GRAY='' C_INV=''
+    if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" && "${SG_COLOR:-auto}" != "never" ]] \
+        || [[ "${SG_COLOR:-auto}" == "always" ]]; then
+        C_RESET=$'\e[0m'  C_BOLD=$'\e[1m'   C_DIM=$'\e[2m'
+        C_RED=$'\e[31m'   C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m'
+        C_BLUE=$'\e[34m'  C_MAGENTA=$'\e[35m' C_CYAN=$'\e[36m'
+        C_WHITE=$'\e[97m' C_GRAY=$'\e[90m'  C_INV=$'\e[7m'
+    fi
+
+    local cs="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [[ "${SG_ASCII:-0}" != "1" && "$cs" =~ [Uu][Tt][Ff]-?8 ]]; then
+        S_OK='✔' S_WARN='⚠' S_FAIL='✘' S_INFO='ℹ' S_ARROW='›' S_DOT='·'
+        B_H='─' B_V='│' B_TL='╭' B_TR='╮' B_BL='╰' B_BR='╯'
+        BAR_FULL='█' BAR_EMPTY='░'
+    else
+        S_OK='[OK]' S_WARN='[!!]' S_FAIL='[XX]' S_INFO='[i]' S_ARROW='>' S_DOT='-'
+        B_H='-' B_V='|' B_TL='+' B_TR='+' B_BL='+' B_BR='+'
+        BAR_FULL='#' BAR_EMPTY='.'
+    fi
+}
+
+# Terminal width, clamped to a readable range.
+ui_width() {
+    local w="${COLUMNS:-}"
+    if [[ -z "$w" ]] && [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+        w=$(tput cols 2>/dev/null)
+    fi
+    [[ "$w" =~ ^[0-9]+$ ]] || w=80
+    (( w > 100 )) && w=100
+    (( w < 50 )) && w=50
+    printf '%s' "$w"
+}
+
+# Repeat a string N times.
+ui_repeat() {
+    local s="$1" n="$2" out=''
+    (( n <= 0 )) && return 0
+    printf -v out '%*s' "$n" ''
+    printf '%s' "${out// /$s}"
+}
+
+# Visible length of a string (ignores ANSI colour codes).
+ui_vlen() {
+    local s="$1"
+    s=$(printf '%s' "$s" | sed 's/\x1b\[[0-9;]*m//g')
+    printf '%s' "${#s}"
+}
+
+ui_strip() { sed 's/\x1b\[[0-9;]*m//g'; }
+
+ui_clear() {
+    if [[ -t 1 && "${SG_NO_CLEAR:-0}" != "1" ]]; then printf '\e[H\e[2J'; fi
+}
+
+ui_line() {
+    local w; w=$(ui_width)
+    printf '%s%s%s\n' "$C_GRAY" "$(ui_repeat "${1:-$B_H}" "$w")" "$C_RESET"
+}
+
+# Boxed header:  ui_header "Title" "subtitle"
+ui_header() {
+    local title="$1" sub="${2:-}" w inner tl sl
+    w=$(ui_width); inner=$(( w - 2 ))
+    tl=$(ui_vlen "$title"); sl=$(ui_vlen "$sub")
+    printf '%s%s%s%s%s\n' "$C_CYAN" "$B_TL" "$(ui_repeat "$B_H" "$inner")" "$B_TR" "$C_RESET"
+    printf '%s%s%s %s%s%s%*s%s%s%s\n' "$C_CYAN" "$B_V" "$C_RESET" "$C_BOLD$C_WHITE" "$title" "$C_RESET" \
+        $(( inner - tl - 1 )) '' "$C_CYAN" "$B_V" "$C_RESET"
+    if [[ -n "$sub" ]]; then
+        printf '%s%s%s %s%s%s%*s%s%s%s\n' "$C_CYAN" "$B_V" "$C_RESET" "$C_GRAY" "$sub" "$C_RESET" \
+            $(( inner - sl - 1 )) '' "$C_CYAN" "$B_V" "$C_RESET"
+    fi
+    printf '%s%s%s%s%s\n' "$C_CYAN" "$B_BL" "$(ui_repeat "$B_H" "$inner")" "$B_BR" "$C_RESET"
+}
+
+# Section divider:  ── Title ─────────
+ui_section() {
+    local title="$1" w tl
+    w=$(ui_width); tl=$(ui_vlen "$title")
+    printf '\n%s%s%s %s%s%s %s%s%s\n' "$C_BLUE" "$(ui_repeat "$B_H" 2)" "$C_RESET" \
+        "$C_BOLD" "$title" "$C_RESET" "$C_BLUE" "$(ui_repeat "$B_H" $(( w - tl - 4 )))" "$C_RESET"
+}
+
+ui_ok()   { printf ' %s%s%s %s\n' "$C_GREEN"  "$S_OK"   "$C_RESET" "$*"; }
+ui_warn() { printf ' %s%s%s %s\n' "$C_YELLOW" "$S_WARN" "$C_RESET" "$*"; }
+ui_fail() { printf ' %s%s%s %s\n' "$C_RED"    "$S_FAIL" "$C_RESET" "$*"; }
+ui_info() { printf ' %s%s%s %s\n' "$C_CYAN"   "$S_INFO" "$C_RESET" "$*"; }
+ui_err()  { printf ' %s%s%s %s\n' "$C_RED"    "$S_FAIL" "$C_RESET" "$*" >&2; }
+ui_hint() { printf '   %s%s %s%s\n' "$C_GRAY" "$S_ARROW" "$*" "$C_RESET"; }
+
+# Key/value line with aligned key.
+ui_kv() {
+    printf '  %s%-18s%s %s\n' "$C_GRAY" "$1" "$C_RESET" "$2"
+}
+
+# Colour for a percentage, using warn/crit thresholds.
+ui_pct_color() {
+    local p="${1%%.*}" warn="${2:-${SG_WARN_PCT:-80}}" crit="${3:-${SG_CRIT_PCT:-90}}"
+    [[ "$p" =~ ^[0-9]+$ ]] || p=0
+    if   (( p >= crit )); then printf '%s' "$C_RED"
+    elif (( p >= warn )); then printf '%s' "$C_YELLOW"
+    else printf '%s' "$C_GREEN"; fi
+}
+
+# Progress bar: ui_bar <percent> [width]
+ui_bar() {
+    local p="${1%%.*}" width="${2:-24}" fill col
+    [[ "$p" =~ ^[0-9]+$ ]] || p=0
+    (( p > 100 )) && p=100
+    fill=$(( p * width / 100 ))
+    col=$(ui_pct_color "$p")
+    printf '%s%s%s%s%s' "$col" "$(ui_repeat "$BAR_FULL" "$fill")" "$C_GRAY" \
+        "$(ui_repeat "$BAR_EMPTY" $(( width - fill )))" "$C_RESET"
+}
+
+# Labeled bar line: ui_meter "Label" pct "extra text"
+ui_meter() {
+    local label="$1" p="$2" extra="${3:-}" col bw
+    (( ${#label} > 14 )) && label="~${label: -13}"
+    col=$(ui_pct_color "$p")
+    bw=$(( $(ui_width) - 48 )); (( bw < 10 )) && bw=10; (( bw > 30 )) && bw=30
+    printf '  %s%-14s%s %s %s%3s%%%s  %s%s%s\n' "$C_GRAY" "$label" "$C_RESET" \
+        "$(ui_bar "$p" "$bw")" "$col" "$p" "$C_RESET" "$C_GRAY" "$extra" "$C_RESET"
+}
+
+# Render tab-separated stdin as an aligned table. First line = header.
+# Pure awk (no dependency on `column`); ANSI codes are ignored for widths.
+ui_table() {
+    awk -F'\t' -v H="$C_BOLD$C_CYAN" -v R="$C_RESET" -v G="$C_GRAY" -v maxw="$(( $(ui_width) - 2 ))" '
+        function vlen(s) { gsub(/\033\[[0-9;]*m/, "", s); gsub(/[\200-\277]/, "", s); return length(s) }
+        { rows[NR] = $0; if (NF > nf) nf = NF
+          for (i = 1; i <= NF; i++) { l = vlen($i); if (l > w[i]) w[i] = l } }
+        END {
+            if (NR == 0) exit
+            for (r = 1; r <= NR; r++) {
+                n = split(rows[r], c, "\t"); line = ""
+                for (i = 1; i <= n; i++) {
+                    cell = c[i]; pad = (i < n) ? w[i] - vlen(cell) + 2 : 0
+                    line = line cell sprintf("%" (pad > 0 ? pad : 0) "s", "")
+                }
+                if (r == 1) printf "  %s%s%s\n", H, line, R
+                else printf "  %s\n", line
+                if (r == 1 && NR > 1) {
+                    tot = 0; for (i = 1; i <= nf; i++) tot += w[i] + 2
+                    if (tot > maxw) tot = maxw
+                    s = sprintf("%" (tot - 2) "s", ""); gsub(/ /, "-", s); printf "  %s%s%s\n", G, s, R
+                }
+            }
+        }'
+}
+
+# Indent and optionally page long output.
+ui_page() {
+    local tmp lines rows
+    tmp=$(mktemp "${TMPDIR:-/tmp}/srvguard.XXXXXX") || { cat; return; }
+    cat > "$tmp"
+    lines=$(wc -l < "$tmp")
+    rows=$(tput lines 2>/dev/null || echo 40)
+    if [[ -t 1 ]] && (( lines > rows - 4 )) && command -v less >/dev/null 2>&1 && [[ "${SG_NO_PAGER:-0}" != "1" ]]; then
+        LESSSECURE=1 less -RFX "$tmp"
+    else
+        cat "$tmp"
+    fi
+    rm -f -- "$tmp"
+}
+
+# Read a line from the user into UI_INPUT. ui_prompt "Question" [default]
+UI_INPUT=''
+ui_prompt() {
+    local q="$1" def="${2:-}" hint=''
+    [[ -n "$def" ]] && hint=" ${C_GRAY}[${def}]${C_RESET}"
+    printf ' %s%s%s %s%s: ' "$C_MAGENTA" "$S_ARROW" "$C_RESET" "$q" "$hint"
+    if ! IFS= read -r UI_INPUT; then UI_INPUT=''; echo; return 1; fi
+    # strip control characters
+    UI_INPUT=$(printf '%s' "$UI_INPUT" | tr -d '\000-\010\013-\037\177')
+    [[ -z "$UI_INPUT" ]] && UI_INPUT="$def"
+    return 0
+}
+
+# Yes/No confirmation, default No.
+ui_confirm() {
+    local ans
+    printf ' %s%s%s %s %s[y/N]%s: ' "$C_YELLOW" "$S_WARN" "$C_RESET" "$1" "$C_GRAY" "$C_RESET"
+    IFS= read -r ans || return 1
+    [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# Strong confirmation for dangerous actions: user must type a word.
+ui_confirm_word() {
+    local msg="$1" word="${2:-yes}" ans
+    printf ' %s%s%s %s\n' "$C_RED" "$S_WARN" "$C_RESET" "$msg"
+    printf '   Type %s%s%s to continue: ' "$C_BOLD" "$word" "$C_RESET"
+    IFS= read -r ans || return 1
+    [[ "$ans" == "$word" ]]
+}
+
+ui_pause() {
+    [[ -t 0 ]] || return 0
+    printf '\n %sPress Enter to continue...%s' "$C_GRAY" "$C_RESET"
+    IFS= read -r _ || true
+}
+
+# Menu: ui_menu "Title" "key|Label" "key|Label" ...   -> UI_CHOICE
+# Items whose key is "-" render as a separator/group heading.
+UI_CHOICE=''
+ui_menu() {
+    local title="$1"; shift
+    local item key label w cols=1 i=0 n
+    local -a keys=() labels=()
+    for item in "$@"; do keys+=("${item%%|*}"); labels+=("${item#*|}"); done
+    n=${#keys[@]}
+    w=$(ui_width)
+    (( w >= 84 && n > 8 )) && cols=2
+    ui_section "$title"
+    if (( cols == 2 )); then
+        local half=$(( (n + 1) / 2 )) colw=$(( (w - 4) / 2 )) left right
+        for (( i = 0; i < half; i++ )); do
+            left=$(ui_menu_fmt "${keys[i]}" "${labels[i]}")
+            right=''
+            (( i + half < n )) && right=$(ui_menu_fmt "${keys[i+half]}" "${labels[i+half]}")
+            printf '  %s%*s%s\n' "$left" $(( colw - $(ui_vlen "$left") )) '' "$right"
+        done
+    else
+        for (( i = 0; i < n; i++ )); do
+            printf '  %s\n' "$(ui_menu_fmt "${keys[i]}" "${labels[i]}")"
+        done
+    fi
+    printf '  %s\n' "$(ui_menu_fmt 0 'Back / Quit')"
+    echo
+    ui_prompt "Select option" || { UI_CHOICE='0'; return; }
+    UI_CHOICE="$UI_INPUT"
+}
+
+ui_menu_fmt() {
+    local key="$1" label="$2"
+    if [[ "$key" == "-" ]]; then
+        printf '%s%s%s' "$C_GRAY" "$label" "$C_RESET"
+    else
+        printf '%s%3s%s %s' "$C_BOLD$C_CYAN" "$key)" "$C_RESET" "$label"
+    fi
+}
+
+# Run a command with a spinner; output captured to a file.
+# ui_spin "message" logfile cmd args...
+ui_spin() {
+    local msg="$1" log="$2"; shift 2
+    local frames='|/-\' i=0 pid rc
+    [[ "$S_OK" == '✔' ]] && frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    "$@" >"$log" 2>&1 &
+    pid=$!
+    if [[ -t 1 ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '\r %s%s%s %s ' "$C_CYAN" "${frames:i++%${#frames}:1}" "$C_RESET" "$msg"
+            sleep 0.15
+        done
+        printf '\r\e[K'
+    fi
+    wait "$pid"; rc=$?
+    if (( rc == 0 )); then ui_ok "$msg"; else ui_fail "$msg (exit $rc, see $log)"; fi
+    return "$rc"
+}
+
+# Run a function in the CURRENT shell (so its globals persist), then page output.
+sg_paged() {
+    local tmp
+    tmp=$(mktemp "${TMPDIR:-/tmp}/srvguard.XXXXXX") || { "$@"; return; }
+    "$@" > "$tmp"
+    local rc=$?
+    ui_page < "$tmp"
+    rm -f -- "$tmp"
+    return "$rc"
+}
+
+# ===== lib/core.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - core: environment hardening, config, logging, validation, locks.
+# ---------------------------------------------------------------------------
+
+SG_VERSION="1.0.0"
+
+# --- Defaults (overridable from /etc/srvguard/srvguard.conf) ---------------
+SG_WARN_PCT=80            # usage % that turns yellow
+SG_CRIT_PCT=90            # usage % that turns red
+SG_MAX_RESULTS=200        # max lines returned by searches/scans
+SG_LOW_PRIORITY=1         # run heavy scans with nice/ionice
+SG_REPORT_KEEP=30         # number of reports to keep
+SG_BACKUP_KEEP=7          # number of /etc backups to keep
+SG_SSH_ROWS=20            # rows shown in ssh log tables
+SG_UPDATE_CACHE_MIN=60    # minutes to cache pending-update counts
+SG_CONFIG_FILE="${SG_CONFIG:-/etc/srvguard/srvguard.conf}"
+SG_INTEGRITY_PATHS="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh /etc/pam.d /etc/crontab /etc/cron.d /etc/cron.daily /etc/systemd/system /etc/ld.so.preload /root/.ssh /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin"
+
+sg_is_root() { [[ ${EUID:-$(id -u)} -eq 0 ]]; }
+has_cmd()    { command -v "$1" >/dev/null 2>&1; }
+has_systemd(){ [[ -d /run/systemd/system ]] && has_cmd systemctl; }
+
+# --- Hardened runtime ------------------------------------------------------
+sg_harden_env() {
+    # Fixed PATH so a hostile $PATH cannot hijack commands run as root.
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    export LC_NUMERIC=C
+    umask 022   # our own files are created with explicit private modes
+    unset IFS CDPATH ENV BASH_ENV GLOBIGNORE
+    IFS=$' \t\n'
+    # Never run apt / dpkg interactively from inside the tool.
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none
+}
+
+# --- Directories -----------------------------------------------------------
+sg_init_dirs() {
+    if sg_is_root; then
+        SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-/var/log/srvguard}"
+        SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-/var/lib/srvguard}"
+    else
+        local base="${XDG_STATE_HOME:-$HOME/.local/state}/srvguard"
+        SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-$base/log}"
+        SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-$base}"
+    fi
+    SG_REPORT_DIR="$SG_STATE_DIR/reports"
+    SG_BACKUP_DIR="$SG_STATE_DIR/backups"
+    SG_LOG_FILE="$SG_LOG_DIR/actions.log"
+    SG_LOCK_FILE="$SG_STATE_DIR/srvguard.lock"
+    local d
+    for d in "$SG_STATE_DIR" "$SG_LOG_DIR" "$SG_REPORT_DIR" "$SG_BACKUP_DIR"; do
+        if [[ ! -d "$d" ]]; then mkdir -p -m 700 -- "$d" 2>/dev/null || true; fi
+    done
+}
+
+# --- Safe config loader ----------------------------------------------------
+# The config is *parsed*, never sourced, so it cannot execute code.
+# Only whitelisted keys with validated values are accepted.
+sg_load_config() {
+    local file="$SG_CONFIG_FILE" line key val owner perm
+    [[ -f "$file" && -r "$file" ]] || return 0
+    owner=$(stat -c %u -- "$file" 2>/dev/null) || return 0
+    perm=$(stat -c %a -- "$file" 2>/dev/null) || return 0
+    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )); then
+        ui_warn "Ignoring insecure config $file (must be owned by root and not group/world-writable)"
+        return 0
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+        case "$key" in
+            WARN_PCT|CRIT_PCT|MAX_RESULTS|REPORT_KEEP|BACKUP_KEEP|SSH_ROWS|UPDATE_CACHE_MIN)
+                valid_int "$val" && printf -v "SG_$key" '%s' "$val" ;;
+            LOW_PRIORITY)
+                [[ "$val" =~ ^[01]$ ]] && SG_LOW_PRIORITY="$val" ;;
+            INTEGRITY_PATHS)
+                [[ "$val" =~ ^[A-Za-z0-9_./\ -]+$ ]] && SG_INTEGRITY_PATHS="$val" ;;
+            COLOR)
+                [[ "$val" =~ ^(auto|always|never)$ ]] && SG_COLOR="$val" ;;
+            ASCII)
+                [[ "$val" =~ ^[01]$ ]] && SG_ASCII="$val" ;;
+            *) : ;;
+        esac
+    done < "$file"
+}
+
+# --- Self integrity: refuse to run as root from insecure files -------------
+sg_self_check() {
+    sg_is_root || return 0
+    local f bad=0 perm owner fix="run install.sh to fix"
+    (( ${SG_BUNDLED:-0} )) && fix="run: sudo $SG_SELF install"
+    while IFS= read -r -d '' f; do
+        owner=$(stat -c %u -- "$f"); perm=$(stat -c %a -- "$f")
+        if (( 8#$perm & 8#002 )); then
+            ui_err "SECURITY: $f is world-writable. Refusing to run as root (fix: chmod go-w $f)."
+            bad=2
+        elif [[ "$owner" != "0" ]] || (( 8#$perm & 8#020 )); then
+            [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable ($fix)."
+            (( bad == 0 )) && bad=1
+        fi
+    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF"
+             else find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null; fi)
+    (( bad == 2 )) && exit 1
+    return 0
+}
+
+# --- Logging ---------------------------------------------------------------
+sg_actor() { printf '%s' "${SUDO_USER:-${USER:-$(id -un)}}"; }
+
+sg_log() {
+    local level="$1"; shift
+    local msg="$*"
+    msg="${msg//$'\n'/ }"
+    printf '%s [%s] user=%s %s\n' "$(date '+%F %T')" "$level" "$(sg_actor)" "$msg" \
+        >> "$SG_LOG_FILE" 2>/dev/null || true
+}
+
+# Audit-trail for state-changing actions: local log + syslog (auth facility).
+sg_audit() {
+    sg_log ACTION "$*"
+    has_cmd logger && logger -t srvguard -p authpriv.notice -- "user=$(sg_actor) $*" 2>/dev/null || true
+}
+
+# --- Privilege helpers -----------------------------------------------------
+sg_need_root() {
+    if ! sg_is_root; then
+        ui_fail "This action needs root privileges. Re-run with: sudo srvguard"
+        return 1
+    fi
+}
+
+sg_need_cmd() {
+    local c
+    for c in "$@"; do
+        if ! has_cmd "$c"; then ui_fail "Required command '$c' is not installed."; return 1; fi
+    done
+}
+
+# Run heavy commands with low CPU and IO priority (protects small servers).
+sg_low() {
+    if [[ "$SG_LOW_PRIORITY" == "1" ]]; then
+        if has_cmd ionice; then nice -n 15 ionice -c3 "$@"; else nice -n 15 "$@"; fi
+    else
+        "$@"
+    fi
+}
+
+# Exclusive lock for state-changing operations (apt, configs ...).
+sg_lock() {
+    exec {SG_LOCK_FD}>>"$SG_LOCK_FILE" || return 1
+    if ! flock -n "$SG_LOCK_FD"; then
+        ui_fail "Another srvguard operation is running (lock: $SG_LOCK_FILE)."
+        return 1
+    fi
+}
+sg_unlock() { [[ -n "${SG_LOCK_FD:-}" ]] && { flock -u "$SG_LOCK_FD"; exec {SG_LOCK_FD}>&-; SG_LOCK_FD=''; }; return 0; }
+
+# Backup a file before modifying it. Prints the backup path.
+sg_backup_file() {
+    local f="$1" dest
+    [[ -e "$f" ]] || return 0
+    dest="$SG_BACKUP_DIR/$(basename -- "$f").$(date +%Y%m%d-%H%M%S).bak"
+    cp -a -- "$f" "$dest" && printf '%s' "$dest"
+}
+
+# Atomically write stdin to a root-owned file with the given mode.
+sg_write_file() {
+    local f="$1" mode="${2:-644}" tmp
+    tmp=$(mktemp "$(dirname -- "$f")/.srvguard.XXXXXX") || return 1
+    cat > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod "$mode" -- "$tmp" && chown root:root -- "$tmp" 2>/dev/null
+    mv -f -- "$tmp" "$f"
+}
+
+# --- Validation ------------------------------------------------------------
+valid_int()  { [[ "$1" =~ ^[0-9]{1,9}$ ]]; }
+valid_port() { valid_int "$1" && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_ipv4() {
+    local ip="$1" o
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+}
+valid_ipv6() { [[ "$1" == *:* && "$1" =~ ^[0-9A-Fa-f:.]{2,45}$ && "$1" != *:::* ]]; }
+valid_ip()   { valid_ipv4 "$1" || valid_ipv6 "$1"; }
+valid_cidr() {
+    local ip="${1%/*}" m="${1#*/}"
+    [[ "$1" == */* ]] || { valid_ip "$1"; return; }
+    valid_int "$m" || return 1
+    if valid_ipv4 "$ip"; then (( 10#$m <= 32 )); else valid_ipv6 "$ip" && (( 10#$m <= 128 )); fi
+}
+valid_unit()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; }
+valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$ && "$1" != *..* ]] || valid_ip "$1"; }
+valid_pattern()  { [[ -n "$1" && ${#1} -le 256 && "$1" != *$'\n'* ]]; }
+valid_jail()     { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; }
+
+# Validate a directory path supplied by the user; prints canonical path.
+valid_dir() {
+    local p="$1" real
+    [[ -n "$p" && "$p" != *$'\n'* ]] || return 1
+    real=$(readlink -f -- "$p" 2>/dev/null) || return 1
+    [[ -d "$real" ]] || return 1
+    case "$real" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) return 1 ;; esac
+    printf '%s' "$real"
+}
+
+# --- Formatting ------------------------------------------------------------
+human_bytes() {
+    if has_cmd numfmt; then numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1"
+    else echo "$1"; fi
+}
+
+# The IP of the SSH client running this session (used for anti-lockout).
+sg_my_ip() {
+    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+    [[ -z "$c" ]] && c=$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')
+    c="${c%% *}"
+    valid_ip "$c" && printf '%s' "$c"
+}
+
+# SSH ports sshd is listening on (effective config).
+sg_ssh_ports() {
+    local ports=''
+    if sg_is_root && has_cmd sshd; then
+        ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -un | tr '\n' ' ')
+    fi
+    if [[ -z "$ports" && -n "${SSH_CONNECTION:-}" ]]; then
+        ports=$(awk '{print $4}' <<<"$SSH_CONNECTION")
+    fi
+    [[ -z "$ports" ]] && ports=22
+    printf '%s' "${ports% }"
+}
+
+# ===== modules/system.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - System dashboard, live monitor and process management.
+# All metrics come from /proc where possible (cheap on small servers).
+# ---------------------------------------------------------------------------
+
+# CPU usage % sampled over a short interval from /proc/stat.
+sys_cpu_pct() {
+    local interval="${1:-0.3}" a b
+    read -r -a a < /proc/stat
+    sleep "$interval"
+    read -r -a b < /proc/stat
+    awk -v a="${a[*]:1:8}" -v b="${b[*]:1:8}" 'BEGIN{
+        n=split(a,x," "); split(b,y," ");
+        for(i=1;i<=n;i++){ta+=x[i]; tb+=y[i]}
+        idle=(y[4]+y[5])-(x[4]+x[5]); tot=tb-ta;
+        if(tot<=0){print 0; exit} printf "%d\n", (100*(tot-idle)/tot)+0.5 }'
+}
+
+# Prints: mem_total_kb mem_avail_kb swap_total_kb swap_free_kb
+sys_mem() {
+    awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2}
+         END{print t+0, a+0, st+0, sf+0}' /proc/meminfo
+}
+
+sys_os_name() {
+    awk -F= '$1=="PRETTY_NAME"{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s
+}
+
+sys_uptime() {
+    local s d h m
+    read -r s _ < /proc/uptime; s=${s%.*}
+    d=$(( s / 86400 )); h=$(( s % 86400 / 3600 )); m=$(( s % 3600 / 60 ))
+    printf '%dd %dh %dm' "$d" "$h" "$m"
+}
+
+# Pending updates "total security" with caching (apt-check is slow Python).
+sys_update_counts() {
+    local cache="$SG_STATE_DIR/updates.cache" age out
+    if [[ -f "$cache" ]]; then
+        age=$(( $(date +%s) - $(stat -c %Y -- "$cache") ))
+        if (( age < SG_UPDATE_CACHE_MIN * 60 )); then
+            out=$(<"$cache"); [[ "$out" =~ ^[0-9]+\ [0-9]+$ ]] && { echo "$out"; return; }
+        fi
+    fi
+    [[ "${1:-}" == "--cached-only" ]] && { echo "? ?"; return; }
+    if [[ -x /usr/lib/update-notifier/apt-check ]]; then
+        out=$(/usr/lib/update-notifier/apt-check 2>&1 >/dev/null | tr ';' ' ')
+    fi
+    if ! [[ "${out:-}" =~ ^[0-9]+\ [0-9]+$ ]]; then
+        local sim; sim=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep '^Inst ')
+        out="$(grep -c . <<<"$sim" | sed 's/^$/0/') $(grep -ci 'security' <<<"$sim")"
+        [[ -z "$sim" ]] && out="0 0"
+    fi
+    echo "$out" > "$cache" 2>/dev/null
+    echo "$out"
+}
+
+sys_failed_units() {
+    has_systemd || { echo "-"; return; }
+    systemctl list-units --state=failed --no-legend --plain 2>/dev/null | grep -c .
+}
+
+# Count of failed SSH auth attempts in the current auth log (cheap grep).
+sys_ssh_fail_count() {
+    local f="${SG_AUTH_LOG:-/var/log/auth.log}"
+    if [[ -r "$f" ]]; then
+        grep -cE 'sshd(-session)?\[[0-9]+\]: (Failed|Invalid user)' -- "$f"
+    else
+        echo "?"
+    fi
+}
+
+sys_f2b_banned_total() {
+    has_cmd fail2ban-client && sg_is_root || { echo "-"; return; }
+    local jails j n total=0
+    jails=$(timeout 5 fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' ')
+    [[ -z "$jails" ]] && { echo "off"; return; }
+    for j in $jails; do
+        n=$(timeout 5 fail2ban-client status "$j" 2>/dev/null | awk -F: '/Currently banned/{gsub(/ /,"",$2); print $2}')
+        total=$(( total + ${n:-0} ))
+    done
+    echo "$total"
+}
+
+# Short one-line health strip used on the main menu (must stay cheap).
+sys_quick_strip() {
+    local cpu mt ma st sf mp dp upd sec rb=''
+    cpu=$(sys_cpu_pct 0.2)
+    read -r mt ma st sf < <(sys_mem)
+    mp=$(( mt > 0 ? (mt - ma) * 100 / mt : 0 ))
+    dp=$(df -P / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+    read -r upd sec < <(sys_update_counts --cached-only)
+    printf '  %sCPU%s %s %s%3s%%%s   %sMEM%s %s %s%3s%%%s   %sDISK /%s %s %s%3s%%%s\n' \
+        "$C_GRAY" "$C_RESET" "$(ui_bar "$cpu" 10)" "$(ui_pct_color "$cpu")" "$cpu" "$C_RESET" \
+        "$C_GRAY" "$C_RESET" "$(ui_bar "$mp" 10)" "$(ui_pct_color "$mp")" "$mp" "$C_RESET" \
+        "$C_GRAY" "$C_RESET" "$(ui_bar "${dp:-0}" 10)" "$(ui_pct_color "${dp:-0}")" "${dp:-0}" "$C_RESET"
+    [[ -f /var/run/reboot-required ]] && rb="  ${C_RED}${S_FAIL} reboot required${C_RESET}"
+    local updtxt="${C_GRAY}updates: run check${C_RESET}"
+    if [[ "$upd" != "?" ]]; then
+        if (( sec > 0 )); then updtxt="${C_RED}${S_WARN} ${sec} security / ${upd} updates${C_RESET}"
+        elif (( upd > 0 )); then updtxt="${C_YELLOW}${S_INFO} ${upd} updates${C_RESET}"
+        else updtxt="${C_GREEN}${S_OK} system up to date${C_RESET}"; fi
+    fi
+    printf '  %s  %s%s %s up %s%s\n' "$updtxt" "$C_GRAY" "$S_DOT" "$(hostname)" "$(sys_uptime)" "$C_RESET$rb"
+}
+
+sys_dashboard() {
+    local cpu cores l1 l5 l15 mt ma st sf mp sp lc
+    ui_header "System Dashboard" "$(hostname) $S_DOT $(sys_os_name) $S_DOT kernel $(uname -r) $S_DOT $(date '+%F %T')"
+
+    ui_section "Resources"
+    cpu=$(sys_cpu_pct 0.4); cores=$(nproc 2>/dev/null || echo 1)
+    read -r l1 l5 l15 _ < /proc/loadavg
+    read -r mt ma st sf < <(sys_mem)
+    mp=$(( mt > 0 ? (mt - ma) * 100 / mt : 0 ))
+    sp=$(( st > 0 ? (st - sf) * 100 / st : 0 ))
+    ui_meter "CPU" "$cpu" "$cores core(s)"
+    ui_meter "Memory" "$mp" "$(( (mt - ma) / 1024 ))M / $(( mt / 1024 ))M used"
+    if (( st > 0 )); then ui_meter "Swap" "$sp" "$(( (st - sf) / 1024 ))M / $(( st / 1024 ))M used"
+    else ui_kv "Swap" "${C_YELLOW}none configured${C_RESET} ${C_GRAY}(consider a small swapfile on low-RAM servers)${C_RESET}"; fi
+    lc=$(awk -v l="$l1" -v c="$cores" 'BEGIN{print (l>c)?"hi":"ok"}')
+    if [[ "$lc" == "hi" ]]; then ui_kv "Load (1/5/15)" "${C_RED}$l1${C_RESET} $l5 $l15"
+    else ui_kv "Load (1/5/15)" "${C_GREEN}$l1${C_RESET} $l5 $l15"; fi
+    ui_kv "Uptime" "$(sys_uptime)"
+    ui_kv "Processes" "$(ps -e --no-headers 2>/dev/null | wc -l) total, $(awk '{print $4}' /proc/loadavg) running/total"
+
+    ui_section "Disks"
+    df -P -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{gsub(/%/,"",$6); print $7, $6, $5, $4}' |
+    while read -r mnt pct avail used; do
+        ui_meter "$mnt" "$pct" "$(human_bytes $(( used * 1024 ))) used, $(human_bytes $(( avail * 1024 ))) free"
+    done
+    df -P -i -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{gsub(/%/,"",$5); if ($5+0 >= 80) print $6, $5}' |
+    while read -r mnt pct; do ui_warn "Inodes on $mnt at ${pct}% used"; done
+
+    ui_section "Security & Maintenance"
+    local upd sec fails banned failed
+    read -r upd sec < <(sys_update_counts)
+    if [[ "$upd" == "?" ]]; then ui_info "Pending updates: unknown"
+    elif (( sec > 0 )); then ui_fail "Pending updates: $upd ($sec security)"
+    elif (( upd > 0 )); then ui_warn "Pending updates: $upd"
+    else ui_ok "System is up to date"; fi
+    if [[ -f /var/run/reboot-required ]]; then ui_fail "Reboot required"; else ui_ok "No reboot required"; fi
+    fails=$(sys_ssh_fail_count)
+    if [[ "$fails" == "?" ]]; then
+        if [[ -e "${SG_AUTH_LOG:-/var/log/auth.log}" ]]; then ui_info "SSH failures: auth log not readable (run as root)"
+        else ui_info "SSH failures: no auth.log (see SSH menu, uses journald)"; fi
+    elif (( fails > 50 )); then ui_warn "SSH failed attempts (current log): $fails"
+    else ui_ok "SSH failed attempts (current log): $fails"; fi
+    banned=$(sys_f2b_banned_total)
+    case "$banned" in
+        -)   ui_info "Fail2ban: not installed or not root" ;;
+        off) ui_warn "Fail2ban: installed but not running" ;;
+        *)   ui_ok "Fail2ban: $banned IP(s) currently banned" ;;
+    esac
+    failed=$(sys_failed_units)
+    if [[ "$failed" == "-" ]]; then ui_info "systemd not available"
+    elif (( failed > 0 )); then ui_fail "Failed systemd units: $failed"
+    else ui_ok "No failed systemd units"; fi
+    ui_kv "Logged-in users" "$(who 2>/dev/null | wc -l)"
+
+    ui_section "Top processes (CPU)"
+    { printf 'PID\tUSER\tCPU%%\tMEM%%\tCOMMAND\n'
+      ps -eo pid=,user=,pcpu=,pmem=,comm= --sort=-pcpu 2>/dev/null | head -5 | awk '{printf "%s\t%s\t%s\t%s\t%s\n",$1,$2,$3,$4,$5}'
+    } | ui_table
+}
+
+# Live, low-overhead monitor. q to quit.
+sys_monitor() {
+    local interval="${1:-3}" key
+    valid_int "$interval" && (( interval >= 1 )) || interval=3
+    while true; do
+        ui_clear
+        sys_monitor_frame "$interval"
+        printf '\n %sRefreshing every %ss %s press q to quit%s' "$C_GRAY" "$interval" "$S_DOT" "$C_RESET"
+        if IFS= read -r -s -n1 -t "$interval" key; then [[ "$key" == [qQ] ]] && break; fi
+        [[ -t 0 ]] || break
+    done
+    echo
+}
+
+sys_monitor_frame() {
+    local cpu cores mt ma st sf mp sp
+    ui_header "Live Monitor" "$(hostname) $S_DOT $(date '+%F %T') $S_DOT up $(sys_uptime)"
+    cpu=$(sys_cpu_pct 0.5); cores=$(nproc)
+    read -r mt ma st sf < <(sys_mem)
+    mp=$(( mt > 0 ? (mt - ma) * 100 / mt : 0 )); sp=$(( st > 0 ? (st - sf) * 100 / st : 0 ))
+    echo
+    ui_meter "CPU" "$cpu" "load $(cut -d' ' -f1-3 /proc/loadavg) / $cores cores"
+    ui_meter "Memory" "$mp" "$(( (mt - ma) / 1024 ))M / $(( mt / 1024 ))M"
+    (( st > 0 )) && ui_meter "Swap" "$sp" "$(( (st - sf) / 1024 ))M / $(( st / 1024 ))M"
+    df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{gsub(/%/,"",$5); print $6, $5}' |
+        while read -r m p; do ui_meter "$m" "$p"; done
+    ui_section "Network (bytes/s)"
+    sys_net_rates 1
+    ui_section "Top processes"
+    { printf 'PID\tUSER\tCPU%%\tMEM%%\tCOMMAND\n'
+      ps -eo pid=,user=,pcpu=,pmem=,comm= --sort=-pcpu | head -8 | awk '{printf "%s\t%s\t%s\t%s\t%s\n",$1,$2,$3,$4,$5}'
+    } | ui_table
+}
+
+# RX/TX rate per interface over N seconds.
+sys_net_rates() {
+    local t="${1:-1}" a b
+    a=$(awk -F'[: ]+' 'NR>2{print $2, $3, $11}' /proc/net/dev)
+    sleep "$t"
+    b=$(awk -F'[: ]+' 'NR>2{print $2, $3, $11}' /proc/net/dev)
+    { printf 'IFACE\tRX/s\tTX/s\n'
+      awk -v t="$t" 'NR==FNR{rx[$1]=$2; tx[$1]=$3; next}
+          $1!="lo" && ($1 in rx){printf "%s\t%d\t%d\n", $1, ($2-rx[$1])/t, ($3-tx[$1])/t}' \
+          <(echo "$a") <(echo "$b") |
+      while IFS=$'\t' read -r i r x; do printf '%s\t%s\t%s\n' "$i" "$(human_bytes "$r")" "$(human_bytes "$x")"; done
+    } | ui_table
+}
+
+# --- Processes -------------------------------------------------------------
+proc_top() {
+    local sort="${1:-pcpu}" n="${2:-15}"
+    { printf 'PID\tPPID\tUSER\tCPU%%\tMEM%%\tRSS\tSTART\tCOMMAND\n'
+      ps -eo pid=,ppid=,user=,pcpu=,pmem=,rss=,start=,args= --sort=-"$sort" 2>/dev/null | head -n "$n" |
+        awk '{rss=$6; c=""; for(i=8;i<=NF;i++) c=c" "$i; c=substr(c,2,60);
+              printf "%s\t%s\t%s\t%s\t%s\t%dM\t%s\t%s\n",$1,$2,$3,$4,$5,rss/1024,$7,c}'
+    } | ui_table
+}
+
+proc_find() {
+    ui_prompt "Process name or pattern" || return
+    valid_pattern "$UI_INPUT" || { ui_fail "Invalid pattern"; return; }
+    { printf 'PID\tUSER\tCOMMAND\n'
+      pgrep -a -f -- "$UI_INPUT" 2>/dev/null | grep -v "^$$ " | while read -r pid cmd; do
+          printf '%s\t%s\t%s\n' "$pid" "$(ps -o user= -p "$pid" 2>/dev/null)" "${cmd:0:70}"
+      done
+    } | ui_table
+}
+
+proc_kill() {
+    ui_prompt "PID to terminate" || return
+    local pid="$UI_INPUT"
+    valid_int "$pid" || { ui_fail "Invalid PID"; return; }
+    if (( pid <= 1 )) || [[ "$pid" == "$$" || "$pid" == "$PPID" ]]; then
+        ui_fail "Refusing to kill PID $pid (init or this session)."; return
+    fi
+    if ! ps -p "$pid" >/dev/null 2>&1; then ui_fail "No such process"; return; fi
+    ps -o pid,user,pcpu,pmem,etime,args -p "$pid" | sed 's/^/  /'
+    local comm; comm=$(ps -o comm= -p "$pid")
+    if [[ "$comm" =~ ^(sshd|sshd-session|systemd|systemd-journal|dbus-daemon|init)$ ]]; then
+        ui_confirm_word "'$comm' is a critical process. Killing it may lock you out." "kill" || return
+    else
+        ui_confirm "Send SIGTERM to $pid ($comm)?" || return
+    fi
+    if kill -TERM "$pid" 2>/dev/null; then
+        sg_audit "kill TERM pid=$pid comm=$comm"
+        local i; for i in 1 2 3 4 5; do ps -p "$pid" >/dev/null 2>&1 || break; sleep 1; done
+        if ps -p "$pid" >/dev/null 2>&1; then
+            ui_warn "Process still alive after 5s."
+            if ui_confirm "Force kill (SIGKILL)?"; then
+                kill -KILL "$pid" && sg_audit "kill KILL pid=$pid comm=$comm" && ui_ok "Killed"
+            fi
+        else
+            ui_ok "Process $pid terminated"
+        fi
+    else
+        ui_fail "Could not signal $pid (permission denied?)"
+    fi
+}
+
+proc_zombies() {
+    local z
+    z=$(ps -eo pid=,ppid=,stat=,comm= | awk '$3 ~ /Z/')
+    if [[ -z "$z" ]]; then ui_ok "No zombie processes"; return; fi
+    { printf 'PID\tPPID\tSTAT\tCOMMAND\n'; awk '{printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}' <<<"$z"; } | ui_table
+    ui_hint "Zombies are cleaned when their parent (PPID) reaps them or exits."
+}
+
+proc_oom() {
+    ui_section "Out-of-memory kills"
+    local out=''
+    if has_cmd journalctl; then
+        out=$(journalctl -k --no-pager -q -o short-iso 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
+    fi
+    [[ -z "$out" ]] && out=$(dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20)
+    if [[ -z "$out" ]]; then ui_ok "No OOM events found"; else sed 's/^/  /' <<<"$out"; fi
+}
+
+sys_menu_processes() {
+    while true; do
+        ui_clear; ui_header "Processes" "Inspect and control running processes"
+        ui_menu "Processes" \
+            "1|Top by CPU" "2|Top by memory" "3|Process tree" "4|Find process" \
+            "5|Terminate a process" "6|Zombie processes" "7|OOM-kill history"
+        case "$UI_CHOICE" in
+            1) proc_top pcpu 20 ;;
+            2) proc_top rss 20 ;;
+            3) if has_cmd pstree; then pstree -pu | head -n 80; else ps -ejH -o pid,user,args | cut -c1-120 | head -n 80; fi ;;
+            4) proc_find ;;
+            5) proc_kill ;;
+            6) proc_zombies ;;
+            7) proc_oom ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+sys_menu_dashboard() {
+    while true; do
+        ui_clear; sys_dashboard
+        ui_menu "Dashboard" "1|Refresh" "2|Live monitor" "3|Refresh pending-updates count now"
+        case "$UI_CHOICE" in
+            1) continue ;;
+            2) ui_prompt "Refresh interval in seconds" 3; sys_monitor "$UI_INPUT" ;;
+            3) rm -f -- "$SG_STATE_DIR/updates.cache"; sys_update_counts >/dev/null ;;
+            0|q|Q) return ;;
+        esac
+    done
+}
+
+# ===== modules/security.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Security audit, hardening wizards and file-integrity baseline.
+# The audit is read-only. Hardening actions always preview, back up,
+# validate and log before applying anything.
+# ---------------------------------------------------------------------------
+
+AUD_PASS=0 AUD_WARN=0 AUD_FAIL=0 AUD_SKIP=0
+AUD_FIXES=()
+
+# aud <PASS|WARN|FAIL|INFO|SKIP> "title" ["detail"] ["fix command / advice"]
+aud() {
+    local r="$1" t="$2" d="${3:-}" fix="${4:-}" line
+    case "$r" in
+        PASS) AUD_PASS=$((AUD_PASS+1)); line="$(ui_ok "$t")" ;;
+        WARN) AUD_WARN=$((AUD_WARN+1)); line="$(ui_warn "$t")" ;;
+        FAIL) AUD_FAIL=$((AUD_FAIL+1)); line="$(ui_fail "$t")" ;;
+        SKIP) AUD_SKIP=$((AUD_SKIP+1)); line=" ${C_GRAY}${S_DOT} $t (skipped)${C_RESET}" ;;
+        *)    line="$(ui_info "$t")" ;;
+    esac
+    printf '%s\n' "$line"
+    [[ -n "$d" ]] && printf '   %s%s%s\n' "$C_GRAY" "$d" "$C_RESET"
+    if [[ -n "$fix" && ( "$r" == WARN || "$r" == FAIL ) ]]; then
+        printf '   %s%s fix: %s%s\n' "$C_CYAN" "$S_ARROW" "$fix" "$C_RESET"
+        AUD_FIXES+=("[$r] $t :: $fix")
+    fi
+}
+
+# --- SSH configuration -----------------------------------------------------
+SSHD_T=''
+ssh_eff() {   # effective lowercase sshd option value
+    local key="${1,,}"
+    if [[ -z "$SSHD_T" ]]; then
+        if sg_is_root && has_cmd sshd; then
+            SSHD_T=$(sshd -T 2>/dev/null)
+        fi
+        if [[ -z "$SSHD_T" ]]; then
+            # Fallback parser: sshd uses the FIRST value found; drop-ins come first on Ubuntu.
+            local f files=()
+            for f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do [[ -r "$f" ]] && files+=("$f"); done
+            (( ${#files[@]} )) && SSHD_T=$(awk 'tolower($1)=="match"{exit} NF>=2 && $1 !~ /^#/ {k=tolower($1); if(!(k in s)){s[k]=1; v=$2; print k, tolower(v)}}' "${files[@]}" 2>/dev/null)
+            SSHD_T="${SSHD_T:-none none}"
+        fi
+    fi
+    awk -v k="$key" '$1==k{print $2; exit}' <<<"$SSHD_T"
+}
+
+audit_ssh() {
+    ui_section "SSH server"
+    if ! has_cmd sshd && [[ ! -f /etc/ssh/sshd_config ]]; then aud INFO "OpenSSH server not installed"; return; fi
+    SSHD_T=''
+    local v f2b_on=0
+    has_cmd fail2ban-client && sg_is_root && timeout 5 fail2ban-client ping >/dev/null 2>&1 && f2b_on=1
+
+    v=$(ssh_eff permitrootlogin); v=${v:-prohibit-password}
+    case "$v" in
+        no) aud PASS "Root login disabled (PermitRootLogin no)" ;;
+        prohibit-password|without-password) aud WARN "Root may log in with keys (PermitRootLogin $v)" "" "Use a sudo user and set PermitRootLogin no (Security > Harden SSH)" ;;
+        *) aud FAIL "Root login with password allowed (PermitRootLogin $v)" "" "Set PermitRootLogin no (Security > Harden SSH)" ;;
+    esac
+    v=$(ssh_eff passwordauthentication); v=${v:-yes}
+    if [[ "$v" == "no" ]]; then aud PASS "Password authentication disabled (keys only)"
+    elif (( f2b_on )); then aud WARN "Password authentication enabled (fail2ban mitigates brute force)" "" "Use SSH keys and set PasswordAuthentication no"
+    else aud FAIL "Password authentication enabled and no fail2ban" "" "Use SSH keys + PasswordAuthentication no, and install fail2ban"; fi
+    v=$(ssh_eff kbdinteractiveauthentication)
+    [[ "$v" == "yes" && "$(ssh_eff usepam)" == "yes" && "$(ssh_eff passwordauthentication)" == "no" ]] &&
+        aud WARN "KbdInteractiveAuthentication yes may still allow password prompts" "" "Set KbdInteractiveAuthentication no"
+    v=$(ssh_eff permitemptypasswords)
+    [[ "${v:-no}" == "no" ]] && aud PASS "Empty passwords not permitted" || aud FAIL "PermitEmptyPasswords is enabled" "" "Set PermitEmptyPasswords no"
+    v=$(ssh_eff maxauthtries); v=${v:-6}
+    if valid_int "$v" && (( v <= 4 )); then aud PASS "MaxAuthTries $v"; else aud WARN "MaxAuthTries is $v (recommended <= 4)" "" "Set MaxAuthTries 3"; fi
+    v=$(ssh_eff x11forwarding)
+    [[ "${v:-no}" == "no" ]] && aud PASS "X11 forwarding disabled" || aud WARN "X11 forwarding enabled" "" "Set X11Forwarding no"
+    v=$(ssh_eff logingracetime); v=${v:-120}
+    if valid_int "$v" && (( v > 0 && v <= 60 )); then aud PASS "LoginGraceTime ${v}s"; else aud WARN "LoginGraceTime ${v}s (recommended <= 60)" "" "Set LoginGraceTime 30"; fi
+    v=$(ssh_eff port)
+    aud INFO "SSH port: ${v:-22}" "$([[ "${v:-22}" == 22 ]] && echo 'Default port: expect heavy bot traffic (fail2ban recommended).')"
+    if [[ -n "$(ssh_eff allowusers)$(ssh_eff allowgroups)" ]]; then aud PASS "SSH login restricted with AllowUsers/AllowGroups"
+    else aud INFO "No AllowUsers/AllowGroups restriction" "Optional: restrict SSH to specific users or a group."; fi
+}
+
+# --- Firewall ----------------------------------------------------------------
+audit_firewall() {
+    ui_section "Firewall"
+    if ! sg_is_root; then aud SKIP "Firewall status needs root"; return; fi
+    if has_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        aud PASS "UFW firewall is active"
+        local def; def=$(ufw status verbose 2>/dev/null | sed -n 's/^Default: //p')
+        [[ "$def" == *"deny (incoming)"* || "$def" == *"reject (incoming)"* ]] && aud PASS "Default incoming policy: deny" ||
+            aud WARN "Default incoming policy is not deny ($def)" "" "ufw default deny incoming"
+    elif fw_nft_filtering; then
+        aud PASS "nftables input filtering present"
+    elif has_cmd iptables && iptables -S INPUT 2>/dev/null | grep -v 'f2b-' | grep -qE '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+        aud PASS "iptables input filtering present"
+    else
+        aud FAIL "No active host firewall detected" "" "Network & Firewall > Set up UFW (keeps SSH open)"
+    fi
+}
+
+# nftables filtering on the input hook, ignoring fail2ban's own tables.
+fw_nft_filtering() {
+    has_cmd nft || return 1
+    local fam name
+    while read -r _ fam name; do
+        [[ "$name" == f2b-* ]] && continue
+        nft list table "$fam" "$name" 2>/dev/null | grep -qE 'hook input.*policy drop|^\s+.*(drop|reject)\s*$' && return 0
+    done < <(nft list tables 2>/dev/null)
+    return 1
+}
+
+# --- Exposed services ------------------------------------------------------
+audit_ports() {
+    ui_section "Listening services"
+    has_cmd ss || { aud SKIP "ss not available"; return; }
+    local listen pub risky p
+    listen=$(ss -Hltnu 2>/dev/null | awk '{print $1, $5}')
+    pub=$(awk '{a=$2; port=a; sub(/.*:/,"",port); addr=a; sub(/:[^:]*$/,"",addr);
+               if (addr ~ /^(0\.0\.0\.0|\*|\[::\]|::)$/) print $1"/"port}' <<<"$listen" | sort -u -t/ -k2n | tr '\n' ' ')
+    aud INFO "Ports open on all interfaces: ${pub:-none}"
+    declare -A risky_map=([3306]="MySQL" [5432]="PostgreSQL" [6379]="Redis" [27017]="MongoDB" [11211]="Memcached"
+        [9200]="Elasticsearch" [2375]="Docker API (unauthenticated!)" [5984]="CouchDB" [8086]="InfluxDB" [9000]="PHP-FPM/Portainer" [23]="Telnet" [21]="FTP")
+    risky=0
+    for p in "${!risky_map[@]}"; do
+        if [[ " $pub " == *"/$p "* ]]; then
+            aud FAIL "${risky_map[$p]} (port $p) is listening on all interfaces" "" "Bind it to 127.0.0.1 or block it in the firewall"
+            risky=1
+        fi
+    done
+    (( risky == 0 )) && aud PASS "No commonly-attacked database/admin ports exposed"
+}
+
+# --- Updates ---------------------------------------------------------------
+audit_updates() {
+    ui_section "Updates"
+    local st upd sec
+    st=$(dpkg-query -W -f='${Status}' unattended-upgrades 2>/dev/null)
+    if [[ "$st" == "install ok installed" ]]; then
+        if grep -qsE 'Unattended-Upgrade\s+"1"' /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/*auto-upgrades 2>/dev/null; then
+            aud PASS "Automatic security updates enabled"
+        else
+            aud WARN "unattended-upgrades installed but not enabled" "" "Updates > Configure automatic security updates"
+        fi
+    else
+        aud FAIL "unattended-upgrades not installed" "" "Updates > Configure automatic security updates"
+    fi
+    read -r upd sec < <(sys_update_counts)
+    if [[ "$upd" == "?" ]]; then aud SKIP "Pending update count unavailable"
+    elif (( sec > 0 )); then aud FAIL "$sec pending security update(s) ($upd total)" "" "Updates > Install security updates"
+    elif (( upd > 0 )); then aud WARN "$upd pending update(s)" "" "Updates > Upgrade packages"
+    else aud PASS "No pending updates"; fi
+    if [[ -f /var/run/reboot-required ]]; then
+        aud WARN "Reboot required to load updated kernel/libraries" "$(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null | cut -c1-120)" "Reboot in a maintenance window"
+    else
+        aud PASS "No reboot pending"
+    fi
+}
+
+# --- Accounts --------------------------------------------------------------
+audit_accounts() {
+    ui_section "Accounts & privileges"
+    local uid0 empty np users
+    uid0=$(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd | tr '\n' ' ')
+    [[ -z "$uid0" ]] && aud PASS "Only root has UID 0" || aud FAIL "Extra UID 0 accounts: $uid0" "" "Remove or change UID of these accounts"
+    if sg_is_root && [[ -r /etc/shadow ]]; then
+        empty=$(awk -F: '$2=="" {print $1}' /etc/shadow | tr '\n' ' ')
+        [[ -z "$empty" ]] && aud PASS "No accounts with empty passwords" || aud FAIL "Accounts with EMPTY password: $empty" "" "passwd -l <user>"
+    else
+        aud SKIP "Empty password check needs root"
+    fi
+    users=$(awk -F: '($3>=1000 && $3<65534) || $3==0 {print $1":"$7}' /etc/passwd | grep -vE ':(/usr/sbin/nologin|/sbin/nologin|/bin/false|/usr/bin/false)$' | cut -d: -f1 | tr '\n' ' ')
+    aud INFO "Accounts with a login shell: ${users:-none}"
+    local sudoers; sudoers=$(getent group sudo admin wheel 2>/dev/null | awk -F: '$4!=""{print $4}' | tr ',\n' '  ')
+    aud INFO "Members of sudo/admin groups: ${sudoers:-none}"
+    if sg_is_root; then
+        np=$(grep -hsE '^[^#].*NOPASSWD' /etc/sudoers /etc/sudoers.d/* 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+        [[ -z "$np" ]] && aud PASS "No passwordless sudo rules" ||
+            aud WARN "Passwordless sudo (NOPASSWD) for: $np" "Common on cloud images; a stolen SSH key then gives full root." "Set a password for the user and remove NOPASSWD in /etc/sudoers.d/"
+    else
+        aud SKIP "sudoers check needs root"
+    fi
+    local maxd; maxd=$(awk '$1=="PASS_MAX_DAYS"{print $2}' /etc/login.defs 2>/dev/null)
+    if valid_int "${maxd:-x}" && (( maxd <= 365 )); then aud PASS "Password max age: $maxd days"
+    else aud INFO "Password max age: ${maxd:-unset} (fine if you use SSH keys only)"; fi
+}
+
+# --- File permissions --------------------------------------------------------
+# chk_perm path maxmode owner-uid
+chk_perm() {
+    local f="$1" max="$2" ouid="${3:-0}" mode uid
+    [[ -e "$f" ]] || return 0
+    mode=$(stat -c %a -- "$f"); uid=$(stat -c %u -- "$f")
+    if (( (8#$mode & ~8#$max) == 0 )) && [[ "$uid" == "$ouid" ]]; then
+        aud PASS "$f permissions $mode"
+    else
+        aud FAIL "$f has mode $mode owner uid $uid (expected <= $max, uid $ouid)" "" "chown root: $f && chmod $max $f"
+    fi
+}
+
+audit_perms() {
+    ui_section "Critical file permissions"
+    chk_perm /etc/passwd 644; chk_perm /etc/group 644
+    chk_perm /etc/shadow 640; chk_perm /etc/gshadow 640
+    chk_perm /etc/sudoers 440; chk_perm /etc/ssh/sshd_config 644
+    chk_perm /etc/crontab 644; chk_perm /root 750
+    local f bad=''
+    for f in /etc/ssh/ssh_host_*_key; do
+        [[ -e "$f" ]] || continue
+        (( (8#$(stat -c %a -- "$f") & 8#077) == 0 )) || bad+="$f "
+    done
+    [[ -z "$bad" ]] && aud PASS "SSH host private keys are private" || aud FAIL "Host keys readable by others: $bad" "" "chmod 600 /etc/ssh/ssh_host_*_key"
+    local h home perm openhomes='' keybad=''
+    while IFS=: read -r h _ _ _ _ home _; do
+        [[ -d "$home" && "$home" == /home/* ]] || continue
+        perm=$(stat -c %a -- "$home")
+        (( 8#$perm & 8#007 )) && openhomes+="$home($perm) "
+        if [[ -d "$home/.ssh" ]]; then
+            (( 8#$(stat -c %a -- "$home/.ssh") & 8#022 )) && keybad+="$home/.ssh "
+            [[ -f "$home/.ssh/authorized_keys" ]] && (( 8#$(stat -c %a -- "$home/.ssh/authorized_keys") & 8#022 )) && keybad+="$home/.ssh/authorized_keys "
+        fi
+    done < /etc/passwd
+    [[ -z "$openhomes" ]] && aud PASS "Home directories not accessible by others" || aud WARN "World-accessible home dirs: $openhomes" "" "chmod 750 <dir>"
+    # shellcheck disable=SC2088
+    [[ -z "$keybad" ]] && aud PASS "~/.ssh and authorized_keys permissions OK" || aud FAIL "Writable by group/others: $keybad" "" "chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys"
+    if [[ -s /etc/ld.so.preload ]]; then aud WARN "/etc/ld.so.preload is in use (common rootkit technique)" "$(head -c 200 /etc/ld.so.preload)" "Verify every library listed is legitimate"; fi
+}
+
+# --- Kernel / sysctl ---------------------------------------------------------
+SYSCTL_BASELINE=(
+    "kernel.randomize_va_space=2"
+    "kernel.kptr_restrict=1"
+    "kernel.dmesg_restrict=1"
+    "fs.protected_hardlinks=1"
+    "fs.protected_symlinks=1"
+    "fs.suid_dumpable=0"
+    "net.ipv4.tcp_syncookies=1"
+    "net.ipv4.conf.all.rp_filter=1"
+    "net.ipv4.conf.all.accept_redirects=0"
+    "net.ipv4.conf.default.accept_redirects=0"
+    "net.ipv4.conf.all.send_redirects=0"
+    "net.ipv4.conf.all.accept_source_route=0"
+    "net.ipv4.conf.all.log_martians=1"
+    "net.ipv4.icmp_echo_ignore_broadcasts=1"
+    "net.ipv6.conf.all.accept_redirects=0"
+)
+
+sysctl_get() { local p="/proc/sys/${1//./\/}"; [[ -r "$p" ]] && cat -- "$p" 2>/dev/null; }
+
+# sysctl_ok key wanted current -> 0 if compliant
+sysctl_ok() {
+    case "$1" in
+        kernel.kptr_restrict|net.ipv4.conf.all.rp_filter) [[ "$3" =~ ^[0-9]+$ ]] && (( $3 >= $2 )) ;;
+        *) [[ "$3" == "$2" ]] ;;
+    esac
+}
+
+audit_kernel() {
+    ui_section "Kernel hardening (sysctl)"
+    local kv k want have bad=() n=0
+    for kv in "${SYSCTL_BASELINE[@]}"; do
+        k="${kv%=*}"; want="${kv#*=}"; have=$(sysctl_get "$k")
+        [[ -z "$have" ]] && continue
+        n=$((n+1))
+        sysctl_ok "$k" "$want" "$have" || bad+=("$k=$have (want $want)")
+    done
+    if (( ${#bad[@]} == 0 )); then
+        aud PASS "Kernel network/memory hardening settings OK ($n checked)"
+    else
+        aud WARN "${#bad[@]} of $n kernel settings not hardened" "" "Security > Apply kernel (sysctl) hardening"
+        local b; for b in "${bad[@]}"; do printf '     %s%s %s%s\n' "$C_GRAY" "$S_DOT" "$b" "$C_RESET"; done
+    fi
+    have=$(sysctl_get net.ipv4.ip_forward)
+    [[ "$have" == 1 ]] && aud INFO "IP forwarding is enabled (expected with Docker/VPN/router)"
+}
+
+# --- Misc system checks --------------------------------------------------------
+audit_misc() {
+    ui_section "System services & logging"
+    local st
+    if has_cmd fail2ban-client; then
+        if sg_is_root; then
+            if timeout 5 fail2ban-client ping >/dev/null 2>&1; then
+                timeout 5 fail2ban-client status 2>/dev/null | grep -q 'sshd' && aud PASS "Fail2ban running with sshd jail" ||
+                    aud WARN "Fail2ban running but no sshd jail" "" "Fail2ban > Install / configure"
+            else
+                aud FAIL "Fail2ban installed but not running" "" "systemctl enable --now fail2ban"
+            fi
+        else aud SKIP "Fail2ban status needs root"; fi
+    else
+        aud WARN "Fail2ban not installed" "" "Fail2ban > Install / configure"
+    fi
+    if has_cmd timedatectl && [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then
+        aud PASS "Clock synchronised (NTP)"
+    elif has_cmd timedatectl && has_systemd; then
+        aud WARN "Clock not NTP-synchronised (log timestamps / TLS may break)" "" "timedatectl set-ntp true"
+    fi
+    if [[ -d /var/log/journal ]] || [[ -r /var/log/syslog ]] || [[ -r /var/log/auth.log ]]; then
+        aud PASS "Persistent system logging present"
+    else
+        aud WARN "No persistent logs (journal is volatile, no rsyslog)" "" "mkdir -p /var/log/journal && systemctl restart systemd-journald"
+    fi
+    st=$(findmnt -no OPTIONS /tmp 2>/dev/null)
+    if [[ -n "$st" ]]; then [[ "$st" == *noexec* ]] && aud PASS "/tmp mounted noexec" || aud INFO "/tmp is a separate mount without noexec"
+    else aud INFO "/tmp is not a separate mount (optional hardening)"; fi
+    if has_cmd apparmor_status || [[ -d /sys/kernel/security/apparmor ]]; then
+        if [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" == "Y" ]]; then aud PASS "AppArmor enabled"
+        else aud WARN "AppArmor not enabled" "" "Enable AppArmor (default on Ubuntu)"; fi
+    fi
+    local core; core=$(sysctl_get kernel.core_pattern)
+    aud INFO "Core pattern: ${core:-unknown}"
+}
+
+# --- Filesystem scans (slower; run in full audit) -------------------------------
+SUID_KNOWN='^/(usr/)?(bin|sbin|lib|libexec|lib/[a-z0-9_-]+)/(sudo|su|passwd|chsh|chfn|gpasswd|newgrp|mount|umount|fusermount3?|pkexec|ping|ping6|traceroute6?\.iputils|chage|expiry|crontab|ssh-agent|at|wall|write|bsd-write|dotlockfile|unix_chkpwd|pam_extrausers_chkpwd|mount\.nfs|mount\.cifs|ntfs-3g|newuidmap|newgidmap|staprun|Xorg\.wrap|sg|ssh-keysign|dbus-daemon-launch-helper|polkit-agent-helper-1|snap-confine|chrome-sandbox|vmware-user-suid-wrapper|mail-lock|mail-unlock|mail-touchlock|lockfile|plocate|mlocate|locate|utempter|ksu|uuidd|camel-lock-helper-[0-9.]+|lxc-user-nic|qemu-bridge-helper|chkpwd|ubuntu-pro-client|nvidia-modprobe)$|/dbus-1(\.0)?/|/openssh/|/policykit-1/|/polkit-1/|/snapd/|/eject/dmcrypt-get-device|/x86_64-linux-gnu/utempter/'
+
+audit_fs_scan() {
+    ui_section "Filesystem scan (low priority)"
+    if ! sg_is_root; then aud SKIP "Filesystem scan needs root"; return; fi
+    local dirs=() d ww unowned suid unknown
+    for d in /etc /usr /bin /sbin /opt /srv /var/www /root /home; do [[ -d "$d" && ! -L "$d" ]] && dirs+=("$d"); done
+    ww=$(sg_low find "${dirs[@]}" -xdev -type f -perm -0002 ! -path '/home/*/.cache/*' 2>/dev/null | head -n 20)
+    [[ -z "$ww" ]] && aud PASS "No world-writable files in system paths" ||
+        aud FAIL "World-writable files found" "$(tr '\n' ' ' <<<"$ww" | cut -c1-300)" "chmod o-w <file>"
+    ww=$(sg_low find / -xdev -type d -perm -0002 ! -perm -1000 2>/dev/null | head -n 20)
+    [[ -z "$ww" ]] && aud PASS "All world-writable directories have the sticky bit" ||
+        aud FAIL "World-writable dirs without sticky bit" "$(tr '\n' ' ' <<<"$ww" | cut -c1-300)" "chmod +t <dir>"
+    unowned=$(sg_low find "${dirs[@]}" -xdev \( -nouser -o -nogroup \) 2>/dev/null | head -n 20)
+    [[ -z "$unowned" ]] && aud PASS "No files without a valid owner/group" ||
+        aud WARN "Unowned files (deleted user?)" "$(tr '\n' ' ' <<<"$unowned" | cut -c1-300)" "chown root:root <file> or remove"
+    suid=$(sg_low find / -xdev -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null)
+    unknown=$(grep -vE "$SUID_KNOWN" <<<"$suid" | grep . | head -n 20)
+    aud INFO "SUID/SGID binaries found: $(grep -c . <<<"$suid")"
+    [[ -z "$unknown" ]] && aud PASS "No unexpected SUID/SGID binaries" ||
+        aud WARN "Unexpected SUID/SGID binaries" "$(tr '\n' ' ' <<<"$unknown" | cut -c1-400)" "Verify with: dpkg -S <file>; remove bit with chmod u-s,g-s"
+    local scripts; scripts=$(sg_low find /tmp /var/tmp /dev/shm -xdev -type f \( -perm -u+x -o -name '*.sh' -o -name '.*' \) 2>/dev/null | head -n 15)
+    [[ -z "$scripts" ]] && aud PASS "No executables/hidden files in /tmp, /var/tmp, /dev/shm" ||
+        aud WARN "Executable or hidden files in temp dirs (check for malware)" "$(tr '\n' ' ' <<<"$scripts" | cut -c1-300)"
+    if [[ -r /var/spool/cron/crontabs ]]; then
+        local ct; ct=$(ls -1 /var/spool/cron/crontabs 2>/dev/null | tr '\n' ' ')
+        aud INFO "Users with crontabs: ${ct:-none}"
+    fi
+}
+
+# --- Driver ------------------------------------------------------------------
+# security_audit [quick|full] ; returns 0 ok, 1 warnings, 2 failures
+security_audit() {
+    local mode="${1:-quick}" total score grade col
+    AUD_PASS=0 AUD_WARN=0 AUD_FAIL=0 AUD_SKIP=0 AUD_FIXES=()
+    ui_header "Security Audit ($mode)" "$(hostname) $S_DOT $(date '+%F %T') $S_DOT srvguard $SG_VERSION"
+    sg_is_root || ui_warn "Running without root: several checks will be skipped."
+    audit_ssh; audit_firewall; audit_ports; audit_updates; audit_accounts
+    audit_perms; audit_kernel; audit_misc
+    [[ "$mode" == "full" ]] && audit_fs_scan
+    total=$(( AUD_PASS + AUD_WARN + AUD_FAIL ))
+    score=$(( total > 0 ? (AUD_PASS * 100 + AUD_WARN * 50) / total : 0 ))
+    if   (( score >= 90 )); then grade="A" col=$C_GREEN
+    elif (( score >= 80 )); then grade="B" col=$C_GREEN
+    elif (( score >= 65 )); then grade="C" col=$C_YELLOW
+    elif (( score >= 50 )); then grade="D" col=$C_YELLOW
+    else grade="F" col=$C_RED; fi
+    ui_section "Result"
+    ui_meter "Security score" "$score" "grade ${grade}"
+    printf '  %s%s %d passed%s   %s%s %d warnings%s   %s%s %d failed%s   %s%d skipped%s\n' \
+        "$C_GREEN" "$S_OK" "$AUD_PASS" "$C_RESET" "$C_YELLOW" "$S_WARN" "$AUD_WARN" "$C_RESET" \
+        "$C_RED" "$S_FAIL" "$AUD_FAIL" "$C_RESET" "$C_GRAY" "$AUD_SKIP" "$C_RESET"
+    printf '  %sOverall grade:%s %s%s%s\n' "$C_GRAY" "$C_RESET" "$C_BOLD$col" "$grade" "$C_RESET"
+    [[ "$mode" == "quick" ]] && ui_hint "Run a full audit to also scan the filesystem (SUID, world-writable, temp dirs)."
+    has_cmd lynis && ui_hint "Lynis is installed: Security > Run Lynis for a deeper audit."
+    sg_log INFO "audit mode=$mode score=$score pass=$AUD_PASS warn=$AUD_WARN fail=$AUD_FAIL"
+    (( AUD_FAIL > 0 )) && return 2
+    (( AUD_WARN > 0 )) && return 1
+    return 0
+}
+
+security_audit_save() {
+    local mode="${1:-quick}" f
+    f="$SG_REPORT_DIR/audit-$(hostname)-$(date +%Y%m%d-%H%M%S).txt"
+    security_audit "$mode" | tee >(ui_strip > "$f")
+    sleep 0.2; chmod 600 -- "$f" 2>/dev/null
+    ui_ok "Report saved: $f"
+}
+
+# --- Hardening: SSH -------------------------------------------------------------
+SSH_DROPIN=/etc/ssh/sshd_config.d/00-srvguard-hardening.conf
+
+security_harden_ssh() {
+    sg_need_root || return
+    sg_need_cmd sshd || return
+    if ! grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+        ui_fail "/etc/ssh/sshd_config has no 'Include /etc/ssh/sshd_config.d/*.conf' line; refusing to continue."
+        return 1
+    fi
+    ui_section "SSH hardening wizard"
+    ui_info "Settings go to $SSH_DROPIN (loaded first, so it overrides cloud-init defaults)."
+    ui_info "Keep THIS session open and test a new SSH login before logging out."
+    local admin="${SUDO_USER:-}" nkeys=0 lines=() pr pa
+    if [[ -z "$admin" || "$admin" == "root" ]]; then
+        ui_prompt "Admin (sudo) username you log in with" || return
+        admin="$UI_INPUT"
+    fi
+    valid_username "$admin" && id "$admin" >/dev/null 2>&1 || { ui_fail "User '$admin' does not exist"; return; }
+    local ahome; ahome=$(getent passwd "$admin" | cut -d: -f6)
+    [[ -s "$ahome/.ssh/authorized_keys" ]] && nkeys=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$ahome/.ssh/authorized_keys")
+    local is_sudo=0; id -nG "$admin" | grep -qwE 'sudo|admin|wheel' && is_sudo=1
+    ui_kv "Admin user" "$admin (sudo: $([[ $is_sudo == 1 ]] && echo yes || echo NO), ssh keys: $nkeys)"
+
+    if (( is_sudo )); then
+        pr=no
+    else
+        ui_warn "'$admin' is not in the sudo group: keeping root key login (prohibit-password)."
+        pr=prohibit-password
+    fi
+    lines+=("PermitRootLogin $pr")
+    if (( nkeys > 0 )); then
+        if ui_confirm "Disable password logins (keys only)? Recommended"; then pa=no; else pa=yes; fi
+    else
+        ui_warn "No SSH keys for '$admin': password login stays enabled to avoid lock-out."
+        ui_hint "Add a key first: Users > Add SSH key, then re-run this wizard."
+        pa=yes
+    fi
+    lines+=("PasswordAuthentication $pa")
+    [[ "$pa" == no ]] && lines+=("KbdInteractiveAuthentication no")
+    lines+=("PermitEmptyPasswords no" "MaxAuthTries 3" "LoginGraceTime 30" "X11Forwarding no"
+            "ClientAliveInterval 300" "ClientAliveCountMax 2" "AllowAgentForwarding no")
+
+    ui_section "Preview"
+    printf '  %s%s%s\n' "$C_CYAN" "# Managed by srvguard - $(date '+%F %T')" "$C_RESET"
+    printf '  %s\n' "${lines[@]}"
+    ui_confirm "Apply this configuration?" || return
+
+    local backup=''
+    [[ -f "$SSH_DROPIN" ]] && backup=$(sg_backup_file "$SSH_DROPIN")
+    mkdir -p /etc/ssh/sshd_config.d
+    { echo "# Managed by srvguard - $(date '+%F %T')"; printf '%s\n' "${lines[@]}"; } | sg_write_file "$SSH_DROPIN" 600
+    local err
+    if ! err=$(sshd -t 2>&1); then
+        ui_fail "sshd config test failed - rolling back:"; sed 's/^/   /' <<<"$err"
+        if [[ -n "$backup" ]]; then cp -a -- "$backup" "$SSH_DROPIN"; else rm -f -- "$SSH_DROPIN"; fi
+        return 1
+    fi
+    SSHD_T=''
+    if [[ "$(ssh_eff passwordauthentication)" != "$pa" ]]; then
+        ui_warn "Effective PasswordAuthentication is '$(ssh_eff passwordauthentication)' - a Match block or other file overrides it."
+    fi
+    if has_systemd && systemctl is-active --quiet ssh.service; then
+        systemctl reload ssh.service && ui_ok "sshd reloaded (existing sessions stay connected)"
+    elif has_systemd && systemctl is-active --quiet sshd.service; then
+        systemctl reload sshd.service && ui_ok "sshd reloaded"
+    elif has_systemd; then
+        ui_info "sshd is socket-activated and idle: the next connection uses the new config."
+    elif [[ -r /run/sshd.pid ]] && kill -HUP "$(cat /run/sshd.pid)" 2>/dev/null; then
+        ui_ok "sshd reloaded (SIGHUP)"
+    else
+        ui_warn "Could not reload sshd automatically; restart it to apply the settings."
+    fi
+    sg_audit "ssh hardening applied: ${lines[*]}"
+    ui_ok "SSH hardened. Test now in a NEW terminal: ssh $admin@<server>"
+}
+
+security_harden_sysctl() {
+    sg_need_root || return
+    local f=/etc/sysctl.d/99-srvguard-hardening.conf kv k have todo=()
+    ui_section "Kernel hardening"
+    ui_info "Only non-compliant settings are changed. IP forwarding is NOT touched."
+    for kv in "${SYSCTL_BASELINE[@]}"; do
+        k="${kv%=*}"; have=$(sysctl_get "$k")
+        [[ -z "$have" ]] && continue
+        sysctl_ok "$k" "${kv#*=}" "$have" || todo+=("$kv")
+    done
+    # keep settings written by an earlier run
+    if [[ -f "$f" ]]; then
+        while IFS= read -r kv; do
+            [[ "$kv" =~ ^([a-z0-9_.]+)\ =\ ([0-9]+)$ ]] || continue
+            [[ " ${todo[*]} " == *" ${BASH_REMATCH[1]}="* ]] || todo+=("${BASH_REMATCH[1]}=${BASH_REMATCH[2]}")
+        done < "$f"
+    fi
+    if (( ${#todo[@]} == 0 )); then ui_ok "All kernel hardening settings already compliant"; return; fi
+    printf '  %s\n' "${todo[@]}"
+    ui_confirm "Write $f and apply now?" || return
+    [[ -f "$f" ]] && sg_backup_file "$f" >/dev/null
+    { echo "# Managed by srvguard - $(date '+%F %T')"
+      for kv in "${todo[@]}"; do echo "${kv%=*} = ${kv#*=}"; done
+    } | sg_write_file "$f" 644
+    if sysctl -p "$f" 2>&1 | sed 's/^/   /'; then ui_ok "Applied (persistent across reboots)"; fi
+    sg_audit "sysctl hardening applied ($f): ${todo[*]}"
+}
+
+# --- File integrity baseline -------------------------------------------------------
+INTEG_DIR() { printf '%s' "$SG_STATE_DIR/integrity"; }
+
+integrity_scan() {  # outputs "sha256  path" for all files in paths
+    local p paths=()
+    for p in $SG_INTEGRITY_PATHS; do [[ -e "$p" ]] && paths+=("$p"); done
+    sg_low find "${paths[@]}" -xdev -type f -print0 2>/dev/null | sort -z | sg_low xargs -0 -r sha256sum 2>/dev/null
+}
+integrity_meta() {
+    local p paths=()
+    for p in $SG_INTEGRITY_PATHS; do [[ -e "$p" ]] && paths+=("$p"); done
+    find "${paths[@]}" -xdev \( -type f -o -type d \) -printf '%m %U %G %p\n' 2>/dev/null | sort -k4
+}
+
+integrity_init() {
+    sg_need_root || return
+    local d; d=$(INTEG_DIR); mkdir -p -m 700 -- "$d"
+    ui_info "Hashing: $SG_INTEGRITY_PATHS"
+    ui_info "Building baseline (low priority, may take a minute)..."
+    integrity_scan > "$d/baseline.sha256.new" && integrity_meta > "$d/baseline.meta.new"
+    mv -f "$d/baseline.sha256.new" "$d/baseline.sha256"; mv -f "$d/baseline.meta.new" "$d/baseline.meta"
+    chmod 600 "$d"/baseline.*
+    date '+%F %T' > "$d/baseline.date"
+    ui_ok "Baseline created: $(wc -l < "$d/baseline.sha256") files"
+    ui_hint "Tip: copy $d off the server - an attacker with root could alter it."
+    sg_audit "integrity baseline created"
+}
+
+# returns 0 = no changes, 2 = changes
+integrity_check() {
+    sg_need_root || return 1
+    local d cur changed added removed meta rc=0
+    d=$(INTEG_DIR)
+    [[ -f "$d/baseline.sha256" ]] || { ui_warn "No baseline yet. Create one first."; return 1; }
+    ui_section "File integrity check (baseline $(cat "$d/baseline.date" 2>/dev/null))"
+    cur=$(mktemp); integrity_scan > "$cur"
+    changed=$(awk 'NR==FNR{h[substr($0,67)]=$1; next} (substr($0,67) in h) && h[substr($0,67)]!=$1 {print substr($0,67)}' "$d/baseline.sha256" "$cur")
+    added=$(comm -13 <(cut -c67- "$d/baseline.sha256" | sort) <(cut -c67- "$cur" | sort))
+    removed=$(comm -23 <(cut -c67- "$d/baseline.sha256" | sort) <(cut -c67- "$cur" | sort))
+    meta=$(diff <(cat "$d/baseline.meta") <(integrity_meta) 2>/dev/null | grep '^>' | cut -c3- | head -n 30)
+    rm -f -- "$cur"
+    if [[ -n "$changed" ]]; then rc=2; ui_fail "Modified files ($(grep -c . <<<"$changed")):"; sed 's/^/     /' <<<"$changed" | head -n 50; fi
+    if [[ -n "$added"   ]]; then rc=2; ui_warn "New files ($(grep -c . <<<"$added")):";     sed 's/^/     /' <<<"$added" | head -n 50; fi
+    if [[ -n "$removed" ]]; then rc=2; ui_warn "Removed files ($(grep -c . <<<"$removed")):"; sed 's/^/     /' <<<"$removed" | head -n 50; fi
+    if [[ -n "$meta"    ]]; then rc=2; ui_warn "Permission/ownership changes (mode uid gid path):"; sed 's/^/     /' <<<"$meta"; fi
+    if (( rc == 0 )); then ui_ok "No changes since baseline"
+    else ui_hint "After legitimate changes (e.g. apt upgrade) re-create the baseline."
+         ui_hint "Package files can be verified with: dpkg --verify"; fi
+    sg_log INFO "integrity check rc=$rc"
+    return "$rc"
+}
+
+security_lynis() {
+    if ! has_cmd lynis; then
+        ui_info "Lynis is a well-known, lightweight, read-only security auditing tool."
+        sg_need_root || return
+        ui_confirm "Install lynis from Ubuntu repositories?" || return
+        sg_lock || return
+        apt-get install -y lynis 2>&1 | tail -n 3; sg_unlock
+        sg_audit "installed lynis"
+    fi
+    has_cmd lynis || return
+    sg_need_root || return
+    local log; log="$SG_LOG_DIR/lynis-$(date +%Y%m%d-%H%M%S).log"
+    ui_spin "Running Lynis (quick, low priority)" "$log" sg_low lynis audit system --quick --no-colors || true
+    local dat=/var/log/lynis-report.dat
+    [[ -r "$dat" ]] || { ui_fail "No Lynis report found"; return; }
+    {
+        ui_section "Lynis results"
+        ui_kv "Hardening index" "$(sed -n 's/^hardening_index=//p' "$dat")"
+        echo; printf '  %sWarnings:%s\n' "$C_RED" "$C_RESET"
+        sed -n 's/^warning\[\]=//p' "$dat" | awk -F'|' '{printf "   - [%s] %s\n",$1,$2}'
+        echo; printf '  %sSuggestions:%s\n' "$C_YELLOW" "$C_RESET"
+        sed -n 's/^suggestion\[\]=//p' "$dat" | awk -F'|' '{printf "   - [%s] %s\n",$1,$2}'
+        echo; ui_hint "Full output: $log"
+    } | ui_page
+}
+
+security_rootkit() {
+    if has_cmd rkhunter; then sg_need_root && sg_low rkhunter --check --sk --rwo 2>&1 | ui_page
+    elif has_cmd chkrootkit; then sg_need_root && sg_low chkrootkit -q 2>&1 | ui_page
+    else
+        ui_info "No rootkit scanner installed."
+        sg_need_root || return
+        ui_confirm "Install chkrootkit (lightweight)?" || return
+        sg_lock || return; apt-get install -y chkrootkit 2>&1 | tail -n 2; sg_unlock
+        sg_audit "installed chkrootkit"
+        has_cmd chkrootkit && sg_low chkrootkit -q 2>&1 | ui_page
+    fi
+}
+
+security_show_fixes() {
+    if (( ${#AUD_FIXES[@]} == 0 )); then ui_info "Run an audit first (or nothing to fix)."; return; fi
+    ui_section "Recommended fixes from last audit"
+    local f; for f in "${AUD_FIXES[@]}"; do printf '  %s\n' "$f"; done
+}
+
+security_menu() {
+    while true; do
+        ui_clear; ui_header "Security" "Audit, hardening and integrity monitoring"
+        ui_menu "Security" \
+            "1|Quick security audit" "2|Full audit (+ filesystem scan)" "3|Save audit report to file" \
+            "4|Show recommended fixes" "5|Harden SSH (wizard)" "6|Apply kernel (sysctl) hardening" \
+            "7|Integrity: create baseline" "8|Integrity: check for changes" "9|Verify package files (dpkg --verify)" \
+            "10|Run Lynis deep audit" "11|Rootkit scan"
+        case "$UI_CHOICE" in
+            1) sg_paged security_audit quick ;;
+            2) sg_paged security_audit full ;;
+            3) ui_prompt "Mode (quick/full)" quick; [[ "$UI_INPUT" == full ]] || UI_INPUT=quick; security_audit_save "$UI_INPUT" ;;
+            4) security_show_fixes ;;
+            5) security_harden_ssh ;;
+            6) security_harden_sysctl ;;
+            7) integrity_init ;;
+            8) integrity_check ;;
+            9) if sg_need_root; then ui_info "Checking package files (this may take a minute)..."
+                 sg_low dpkg --verify 2>/dev/null | grep -v ' c /' | head -n 100 | sed 's/^/  /' | ui_page
+                 ui_hint "Lines show changed files; '5' = checksum differs. Config files (c) are hidden."; fi ;;
+            10) security_lynis ;;
+            11) security_rootkit ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/sshlog.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - SSH login analysis (auth.log or journald).
+# Normalises sshd log lines into TSV:  type ts user ip method count
+#   type = ok | fail | invalid
+# ---------------------------------------------------------------------------
+
+SSH_SCOPE="current"   # current | all  (all = include rotated / compressed logs)
+
+# Raw sshd log lines, oldest first.
+ssh_log_raw() {
+    local f files=()
+    if [[ -n "${SG_AUTH_LOG:-}" ]]; then
+        cat -- "$SG_AUTH_LOG"; return
+    fi
+    if [[ -r /var/log/auth.log ]]; then
+        if [[ "$SSH_SCOPE" == "all" ]]; then
+            # oldest rotation first: auth.log.4.gz ... auth.log.1 auth.log
+            while IFS= read -r f; do files+=("$f"); done < <(ls -1 /var/log/auth.log* 2>/dev/null | sort -t. -k3,3rn)
+            for f in "${files[@]}"; do
+                [[ "$f" == /var/log/auth.log ]] && continue
+                zcat -f -- "$f" 2>/dev/null
+            done
+        fi
+        grep -E 'sshd(-session)?\[' /var/log/auth.log 2>/dev/null
+    elif has_cmd journalctl; then
+        local since=(--since "-7d")
+        [[ "$SSH_SCOPE" == "all" ]] && since=()
+        journalctl -q --no-pager -o short-iso "${since[@]}" _COMM=sshd _COMM=sshd-session 2>/dev/null
+    fi
+}
+
+ssh_log_available() {
+    [[ -n "${SG_AUTH_LOG:-}" || -r /var/log/auth.log ]] && return 0
+    if has_cmd journalctl && journalctl -q -n1 _COMM=sshd >/dev/null 2>&1; then return 0; fi
+    ui_fail "No readable SSH log (need /var/log/auth.log or journal access). Try: sudo srvguard"
+    return 1
+}
+
+# POSIX awk (works with mawk). Emits normalised TSV.
+SSH_AWK='
+{
+    if ($1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) ts = substr($1,1,10) " " substr($1,12,8)
+    else ts = $1 " " $2 " " $3
+    msg = $0
+    if (!sub(/^.*sshd(-session)?\[[0-9]+\]: /, "", msg)) next
+    rep = 1
+    if (msg ~ /^message repeated [0-9]+ times: \[ /) {
+        split(msg, r, " "); rep = r[3] + 0
+        sub(/^message repeated [0-9]+ times: \[ /, "", msg); sub(/ *\]$/, "", msg)
+    }
+    n = split(msg, f, " ")
+    type = ""; user = "-"; ip = "-"; method = "-"
+    if (msg ~ /^Accepted /) {
+        type = "ok"; method = f[2]; user = f[4]
+    } else if (msg ~ /^Failed (password|publickey|none|keyboard-interactive)/) {
+        type = "fail"; method = f[2]
+        if (f[4] == "invalid" && f[5] == "user") { type = "invalid"; user = (f[6] == "from") ? "(empty)" : f[6] } else user = f[4]
+    } else if (msg ~ /^Invalid user /) {
+        type = "invalid"; user = (f[3] == "from") ? "(empty)" : f[3]; method = "probe"
+    } else next
+    for (i = 1; i < n; i++) if (f[i] == "from") { ip = f[i+1] }
+    if (ip !~ /^[0-9A-Fa-f.:]+$/) ip = "?"
+    if (user != "(empty)") gsub(/[^A-Za-z0-9._@-]/, "?", user)
+    if (length(user) > 32) user = substr(user, 1, 32) "~"
+    printf "%s\t%s\t%s\t%s\t%s\t%d\n", type, ts, user, ip, method, rep
+}'
+
+# Parsed events (cached per call chain in a temp file for speed).
+SSH_PARSED=''
+ssh_parse() {
+    if [[ -z "$SSH_PARSED" || ! -f "$SSH_PARSED" ]]; then
+        SSH_PARSED=$(mktemp "${TMPDIR:-/tmp}/srvguard-ssh.XXXXXX")
+        ssh_log_raw | awk "$SSH_AWK" > "$SSH_PARSED"
+    fi
+}
+ssh_reset() { [[ -n "$SSH_PARSED" ]] && rm -f -- "$SSH_PARSED"; SSH_PARSED=''; }
+
+# "Invalid user X from IP" (probe) is usually followed by "Failed password for
+# invalid user X from IP" for the SAME attempt. De-duplicate in stream order.
+ssh_attempts() {  # TSV: ts user ip count
+    awk -F'\t' '
+        $1=="fail" {print $2"\t"$3"\t"$4"\t"$6; next}
+        $1=="invalid" && $5=="probe" {k=$4"|"$3; pend[k]++; print $2"\t"$3"\t"$4"\t"$6; next}
+        $1=="invalid" {k=$4"|"$3; if (pend[k]>0) {pend[k]--; next} print $2"\t"$3"\t"$4"\t"$6}' "$SSH_PARSED"
+}
+
+ssh_banned_set() {
+    has_cmd fail2ban-client && sg_is_root || return 0
+    local j
+    for j in $(timeout 5 fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' '); do
+        timeout 5 fail2ban-client status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p'
+    done | tr ' ' '\n' | grep . | sort -u
+}
+
+ssh_successful() {
+    local n="${1:-$SG_SSH_ROWS}"
+    ui_section "Successful SSH logins (last $n)"
+    local rows; rows=$(awk -F'\t' '$1=="ok"' "$SSH_PARSED" | tail -n "$n")
+    [[ -z "$rows" ]] && { ui_info "No successful logins found in the selected logs"; return; }
+    { printf 'TIME\tUSER\tFROM\tMETHOD\n'; awk -F'\t' '{print $2"\t"$3"\t"$4"\t"$5}' <<<"$rows"; } | ui_table
+}
+
+ssh_failed() {
+    local n="${1:-$SG_SSH_ROWS}"
+    ui_section "Failed SSH attempts (last $n)"
+    local rows; rows=$(ssh_attempts | tail -n "$n")
+    [[ -z "$rows" ]] && { ui_ok "No failed attempts found"; return; }
+    { printf 'TIME\tUSER\tFROM\tx\n'; cat <<<"$rows"; } | ui_table
+}
+
+ssh_top_ips() {
+    local n="${1:-15}" banned
+    ui_section "Top attacking IPs"
+    banned=$(ssh_banned_set)
+    local rows; rows=$(ssh_attempts | awk -F'\t' '{c[$3]+=$4; if(!($3 in f)) f[$3]=$1; l[$3]=$1}
+        END{for(i in c) printf "%d\t%s\t%s\t%s\n", c[i], i, f[i], l[i]}' | sort -t$'\t' -k1,1rn | head -n "$n")
+    [[ -z "$rows" ]] && { ui_ok "No attackers found"; return; }
+    { printf 'ATTEMPTS\tIP\tFIRST SEEN\tLAST SEEN\tFAIL2BAN\n'
+      while IFS=$'\t' read -r c ip first last; do
+          local st="-"; grep -qxF -- "$ip" <<<"$banned" && st="BANNED"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ip" "$first" "$last" "$st"
+      done <<<"$rows"
+    } | ui_table
+}
+
+ssh_top_users() {
+    local n="${1:-15}"
+    ui_section "Most targeted usernames"
+    local rows; rows=$(ssh_attempts | awk -F'\t' '{c[$2]+=$4} END{for(u in c) printf "%d\t%s\n", c[u], u}' | sort -rn | head -n "$n")
+    [[ -z "$rows" ]] && { ui_ok "None"; return; }
+    { printf 'ATTEMPTS\tUSERNAME\tEXISTS ON SYSTEM\n'
+      while IFS=$'\t' read -r c u; do
+          local ex="no"; getent passwd "$u" >/dev/null 2>&1 && ex="YES"
+          printf '%s\t%s\t%s\n' "$c" "$u" "$ex"
+      done <<<"$rows"
+    } | ui_table
+}
+
+ssh_summary() {
+    local ok fails uips ips users suspicious
+    ui_section "SSH summary ($SSH_SCOPE logs)"
+    ok=$(awk -F'\t' '$1=="ok"' "$SSH_PARSED" | grep -c .)
+    fails=$(ssh_attempts | awk -F'\t' '{s+=$4} END{print s+0}')
+    uips=$(ssh_attempts | cut -f3 | sort -u | grep -c .)
+    ips=$(awk -F'\t' '$1=="ok"{print $4}' "$SSH_PARSED" | sort -u | tr '\n' ' ')
+    users=$(awk -F'\t' '$1=="ok"{print $3}' "$SSH_PARSED" | sort -u | tr '\n' ' ')
+    ui_kv "Successful logins" "$ok"
+    ui_kv "Login users" "${users:--}"
+    ui_kv "Login source IPs" "${ips:--}"
+    ui_kv "Failed attempts" "$fails from $uips unique IPs"
+    # Successful logins from IPs that also brute-forced: possible compromise.
+    suspicious=$(awk -F'\t' 'NR==FNR{b[$3]+=$4; next} $1=="ok"{ok[$4]=$3}
+        END{for(i in ok) if (b[i]>=5) printf "%s (user %s, %d failures)\n", i, ok[i], b[i]}' <(ssh_attempts) "$SSH_PARSED")
+    if [[ -n "$suspicious" ]]; then
+        ui_fail "Successful login from IPs with many failures (possible brute-force success!):"
+        sed 's/^/     /' <<<"$suspicious"
+    else
+        ui_ok "No successful login from a brute-forcing IP"
+    fi
+    local rootok; rootok=$(awk -F'\t' '$1=="ok" && $3=="root"' "$SSH_PARSED" | grep -c .)
+    (( rootok > 0 )) && ui_warn "Direct root logins: $rootok (prefer a sudo user)"
+    local pw; pw=$(awk -F'\t' '$1=="ok" && $5=="password"' "$SSH_PARSED" | grep -c .)
+    (( pw > 0 )) && ui_warn "Password-based logins: $pw (prefer SSH keys)"
+}
+
+ssh_per_day() {
+    ui_section "Activity per day"
+    # merge successes (from parsed) and de-duplicated attempts, keyed by day
+    { printf 'DAY\tSUCCESS\tFAILED\tGRAPH (failed)\n'
+      { awk -F'\t' '$1=="ok"{print "ok\t"$2"\t1"}' "$SSH_PARSED"; ssh_attempts | awk -F'\t' '{print "bad\t"$1"\t"$4}'; } |
+      sort -t$'\t' -k2,2 -s |
+      awk -F'\t' -v B="$BAR_FULL" '{split($2,d," "); day=(d[1] ~ /-/)? d[1] : d[1]" "d[2];
+                   if(!(day in seen)){seen[day]=1; order[++n]=day}
+                   if($1=="ok") ok[day]+=$3; else bad[day]+=$3; if (bad[day]>mx) mx=bad[day]}
+                  END{for(i=1;i<=n;i++){ day=order[i]; len=(mx>0)? int(bad[day]*30/mx) : 0; g="";
+                      for(j=0;j<len;j++) g=g B; printf "%s\t%d\t%d\t%s\n", day, ok[day], bad[day], g }}' | tail -n 14
+    } | ui_table
+}
+
+ssh_lookup_ip() {
+    ui_prompt "IP address to look up" || return
+    valid_ip "$UI_INPUT" || { ui_fail "Invalid IP"; return; }
+    local ip="$UI_INPUT"
+    ui_section "Events for $ip"
+    { printf 'TYPE\tTIME\tUSER\tMETHOD\tx\n'
+      awk -F'\t' -v ip="$ip" '$4==ip{print $1"\t"$2"\t"$3"\t"$5"\t"$6}' "$SSH_PARSED" | tail -n 40
+    } | ui_table
+    ssh_banned_set | grep -qxF -- "$ip" && ui_info "$ip is currently banned by fail2ban"
+}
+
+ssh_sessions() {
+    ui_section "Currently logged in"
+    who -u 2>/dev/null | sed 's/^/  /'
+    ui_section "Last logins (wtmp)"
+    if has_cmd last; then last -n 15 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+    else ui_info "'last' not available"; fi
+    if sg_is_root && has_cmd lastb; then
+        ui_section "Last failed logins (btmp)"
+        lastb -n 10 -w -a 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+    fi
+}
+
+# Non-interactive report used by CLI and reports.
+ssh_report() {
+    ssh_log_available || return 1
+    ssh_reset; ssh_parse
+    ssh_summary; ssh_successful 10; ssh_top_ips 10; ssh_top_users 10
+    ssh_reset
+}
+
+ssh_menu() {
+    ssh_log_available || { ui_pause; return; }
+    while true; do
+        ui_clear; ui_header "SSH Login Analysis" "Source: $( [[ -r /var/log/auth.log || -n ${SG_AUTH_LOG:-} ]] && echo "${SG_AUTH_LOG:-/var/log/auth.log}" || echo journald ) $S_DOT scope: $SSH_SCOPE logs"
+        ui_menu "SSH logs" \
+            "1|Summary & alerts" "2|Successful logins" "3|Failed attempts" "4|Top attacking IPs" \
+            "5|Most targeted usernames" "6|Activity per day" "7|Look up an IP" "8|Sessions & last logins" \
+            "9|Toggle scope (current / all rotated logs)"
+        ssh_reset
+        case "$UI_CHOICE" in
+            1) ssh_parse; ssh_summary ;;
+            2) ssh_parse; ui_prompt "How many rows" "$SG_SSH_ROWS"; valid_int "$UI_INPUT" || UI_INPUT=$SG_SSH_ROWS; ssh_successful "$UI_INPUT" | ui_page ;;
+            3) ssh_parse; ui_prompt "How many rows" "$SG_SSH_ROWS"; valid_int "$UI_INPUT" || UI_INPUT=$SG_SSH_ROWS; ssh_failed "$UI_INPUT" | ui_page ;;
+            4) ssh_parse; ssh_top_ips 20 ;;
+            5) ssh_parse; ssh_top_users 20 ;;
+            6) ssh_parse; ssh_per_day ;;
+            7) ssh_parse; ssh_lookup_ip ;;
+            8) ssh_sessions | ui_page ;;
+            9) [[ "$SSH_SCOPE" == current ]] && SSH_SCOPE=all || SSH_SCOPE=current; continue ;;
+            0|q|Q) ssh_reset; return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ssh_reset
+        ui_pause
+    done
+}
+
+# ===== modules/fail2ban.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Fail2ban manager: status, bans, unbans, guided install.
+# ---------------------------------------------------------------------------
+
+F2B_LOCAL=/etc/fail2ban/jail.d/srvguard.local
+
+f2b() { timeout 10 fail2ban-client "$@"; }
+
+f2b_ready() {
+    if ! has_cmd fail2ban-client; then
+        ui_warn "Fail2ban is not installed. Use 'Install / configure fail2ban'."
+        return 1
+    fi
+    sg_need_root || return 1
+    if ! f2b ping >/dev/null 2>&1; then
+        ui_fail "Fail2ban server is not running."
+        ui_hint "Start it with: systemctl enable --now fail2ban   (or option 'Restart fail2ban')"
+        return 1
+    fi
+}
+
+f2b_jails() { f2b status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr -d ' ' | tr ',' '\n' | grep .; }
+
+f2b_status() {
+    f2b_ready || return
+    ui_section "Fail2ban $(f2b version 2>/dev/null)"
+    local j out
+    { printf 'JAIL\tFAILED NOW\tTOTAL FAILED\tBANNED NOW\tTOTAL BANNED\n'
+      for j in $(f2b_jails); do
+          out=$(f2b status "$j" 2>/dev/null)
+          printf '%s\t%s\t%s\t%s\t%s\n' "$j" \
+              "$(awk -F: '/Currently failed/{gsub(/[ \t]/,"",$2);print $2}' <<<"$out")" \
+              "$(awk -F: '/Total failed/{gsub(/[ \t]/,"",$2);print $2}' <<<"$out")" \
+              "$(awk -F: '/Currently banned/{gsub(/[ \t]/,"",$2);print $2}' <<<"$out")" \
+              "$(awk -F: '/Total banned/{gsub(/[ \t]/,"",$2);print $2}' <<<"$out")"
+      done
+    } | ui_table
+    local bt fr mr
+    bt=$(f2b get sshd bantime 2>/dev/null); fr=$(f2b get sshd findtime 2>/dev/null); mr=$(f2b get sshd maxretry 2>/dev/null)
+    [[ -n "$bt" ]] && ui_hint "sshd jail: bantime ${bt}s, findtime ${fr}s, maxretry ${mr}"
+}
+
+f2b_banned() {
+    f2b_ready || return
+    local j ips any=0
+    for j in $(f2b_jails); do
+        ips=$(f2b status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p')
+        [[ -z "${ips// }" ]] && continue
+        any=1
+        ui_section "Jail: $j ($(wc -w <<<"$ips") banned)"
+        tr ' ' '\n' <<<"$ips" | grep . | awk -v per="$(( ($(ui_width) - 2) / 20 ))" '{printf "  %-18s", $0; if (NR % per == 0) print ""} END{if (NR % per) print ""}'
+    done
+    (( any )) || ui_ok "No IPs are currently banned"
+}
+
+f2b_unban() {
+    f2b_ready || return
+    ui_prompt "IP to unban (from all jails)" || return
+    valid_ip "$UI_INPUT" || { ui_fail "Invalid IP address"; return; }
+    if f2b unban "$UI_INPUT" >/dev/null 2>&1; then
+        ui_ok "Unbanned $UI_INPUT"; sg_audit "fail2ban unban ip=$UI_INPUT"
+    else
+        ui_fail "Unban failed (IP not banned?)"
+    fi
+}
+
+f2b_ban() {
+    f2b_ready || return
+    ui_prompt "IP to ban" || return
+    local ip="$UI_INPUT" jail me
+    valid_ip "$ip" || { ui_fail "Invalid IP address"; return; }
+    me=$(sg_my_ip)
+    if [[ -n "$me" && "$ip" == "$me" ]]; then ui_fail "That is YOUR current SSH client IP. Refusing to ban."; return; fi
+    case "$ip" in 127.*|::1) ui_fail "Refusing to ban localhost"; return ;; esac
+    ui_info "Jails: $(f2b_jails | tr '\n' ' ')"
+    ui_prompt "Jail" "sshd" || return; jail="$UI_INPUT"
+    valid_jail "$jail" && f2b_jails | grep -qxF -- "$jail" || { ui_fail "Unknown jail"; return; }
+    ui_confirm "Ban $ip in jail $jail?" || return
+    if f2b set "$jail" banip "$ip" >/dev/null 2>&1; then ui_ok "Banned $ip"; sg_audit "fail2ban ban ip=$ip jail=$jail"
+    else ui_fail "Ban failed"; fi
+}
+
+f2b_check_ip() {
+    f2b_ready || return
+    ui_prompt "IP to check" || return
+    valid_ip "$UI_INPUT" || { ui_fail "Invalid IP"; return; }
+    local j found=0
+    for j in $(f2b_jails); do
+        if f2b status "$j" 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p' | tr ' ' '\n' | grep -qxF -- "$UI_INPUT"; then
+            ui_warn "$UI_INPUT is banned in jail '$j'"; found=1
+        fi
+    done
+    (( found )) || ui_ok "$UI_INPUT is not banned"
+    [[ -r /var/log/fail2ban.log ]] && { ui_section "History"; grep -F -- " $UI_INPUT" /var/log/fail2ban.log | tail -n 10 | sed 's/^/  /'; }
+}
+
+f2b_activity() {
+    local log=/var/log/fail2ban.log
+    sg_need_root || return
+    [[ -r "$log" ]] || { ui_info "No $log"; return; }
+    ui_section "Recent fail2ban actions"
+    grep -E 'NOTICE +\[[^]]+\] +(Restore )?(Ban|Unban) ' "$log" | tail -n 30 | awk '{
+        jail=""; act=""; for(i=3;i<=NF;i++) if ($i ~ /^\[.+\]$/) { jail=$i; act=$(i+1); break }
+        printf "  %s %s  %-8s %-12s %s\n", $1, substr($2,1,8), act, jail, $NF }' |
+        sed -e "s/ Ban /${C_RED} Ban ${C_RESET}/" -e "s/ Unban /${C_GREEN} Unban ${C_RESET}/"
+    ui_section "Bans per day (last 10 days)"
+    grep -E 'NOTICE +\[[^]]+\] +Ban ' "$log" | awk '{c[$1]++} END{for(d in c) print d, c[d]}' | sort | tail -n 10 | sed 's/^/  /'
+}
+
+f2b_install() {
+    sg_need_root || return
+    ui_section "Fail2ban install & configuration"
+    if ! has_cmd fail2ban-client; then
+        ui_confirm "Install fail2ban from Ubuntu repositories?" || return
+        sg_lock || return
+        apt-get update -qq >/dev/null 2>&1
+        apt-get install -y fail2ban 2>&1 | tail -n 3 | sed 's/^/   /'
+        sg_unlock
+        has_cmd fail2ban-client || { ui_fail "Installation failed"; return 1; }
+        sg_audit "installed fail2ban"
+    fi
+    local me ports backend="auto" ignore="127.0.0.1/8 ::1" bantime maxretry
+    me=$(sg_my_ip); ports=$(sg_ssh_ports | tr ' ' ',')
+    [[ -n "$me" ]] && ignore+=" $me"
+    [[ -r /var/log/auth.log ]] || backend="systemd"
+    ui_prompt "Ban time (e.g. 1h, 1d)" "1h"; bantime="$UI_INPUT"
+    [[ "$bantime" =~ ^[0-9]+[smhdw]?$ ]] || bantime="1h"
+    ui_prompt "Max failures before ban" "5"; maxretry="$UI_INPUT"
+    valid_int "$maxretry" && (( maxretry >= 2 && maxretry <= 20 )) || maxretry=5
+    ui_prompt "Extra IPs/CIDRs to never ban (space separated, optional)" ""
+    local x; for x in $UI_INPUT; do valid_cidr "$x" && ignore+=" $x" || ui_warn "Skipping invalid entry: $x"; done
+
+    local conf
+    conf=$(cat <<EOF
+# Managed by srvguard - $(date '+%F %T')
+[DEFAULT]
+bantime  = $bantime
+findtime = 10m
+maxretry = $maxretry
+# repeat offenders get exponentially longer bans (max 1 week)
+bantime.increment = true
+bantime.maxtime   = 1w
+ignoreip = $ignore
+
+[sshd]
+enabled = true
+port    = $ports
+backend = $backend
+mode    = aggressive
+
+[recidive]
+enabled  = true
+backend  = auto
+logpath  = /var/log/fail2ban.log
+bantime  = 1w
+findtime = 1d
+maxretry = 5
+EOF
+)
+    ui_section "Preview: $F2B_LOCAL"
+    sed 's/^/  /' <<<"$conf"
+    [[ -n "$me" ]] && ui_ok "Your IP ($me) is whitelisted to prevent lock-out" || ui_warn "Could not detect your SSH client IP to whitelist."
+    ui_confirm "Write config and (re)start fail2ban?" || return
+    local backup=''; [[ -f "$F2B_LOCAL" ]] && backup=$(sg_backup_file "$F2B_LOCAL")
+    sg_write_file "$F2B_LOCAL" 644 <<<"$conf"
+    if ! fail2ban-client -t >/dev/null 2>&1; then
+        ui_fail "Configuration test failed - rolling back"
+        fail2ban-client -t 2>&1 | tail -n 5 | sed 's/^/   /'
+        if [[ -n "$backup" ]]; then cp -a -- "$backup" "$F2B_LOCAL"; else rm -f -- "$F2B_LOCAL"; fi
+        return 1
+    fi
+    if has_systemd; then
+        systemctl enable fail2ban >/dev/null 2>&1
+        systemctl restart fail2ban && ui_ok "fail2ban restarted"
+    else
+        f2b reload >/dev/null 2>&1 || fail2ban-client start >/dev/null 2>&1
+    fi
+    sg_audit "fail2ban configured ($F2B_LOCAL) bantime=$bantime maxretry=$maxretry"
+    sleep 2
+    # verify the jails really started (config test does not catch backend errors)
+    local running; running=$(f2b_jails | tr '\n' ' ')
+    if [[ " $running " != *" sshd "* || " $running " != *" recidive "* ]]; then
+        ui_fail "Not all jails started (running: ${running:-none}). Recent errors:"
+        grep -E 'ERROR' /var/log/fail2ban.log 2>/dev/null | tail -n 3 | cut -c1-200 | sed 's/^/   /'
+        return 1
+    fi
+    ui_ok "Jails running: $running"
+    f2b_status
+}
+
+f2b_restart() {
+    sg_need_root || return
+    has_cmd fail2ban-client || { ui_fail "fail2ban not installed"; return; }
+    if fail2ban-client -t >/dev/null 2>&1; then
+        if has_systemd; then systemctl restart fail2ban; else fail2ban-client restart >/dev/null 2>&1; fi
+        ui_ok "fail2ban restarted"; sg_audit "fail2ban restart"
+    else
+        ui_fail "Config test failed; not restarting:"; fail2ban-client -t 2>&1 | tail -n 5 | sed 's/^/   /'
+    fi
+}
+
+f2b_menu() {
+    while true; do
+        ui_clear; ui_header "Fail2ban Manager" "Brute-force protection"
+        ui_menu "Fail2ban" \
+            "1|Status of all jails" "2|List banned IPs" "3|Unban an IP" "4|Ban an IP manually" \
+            "5|Check an IP" "6|Recent activity" "7|Install / configure fail2ban" "8|Test config & restart" \
+            "9|Show active config"
+        case "$UI_CHOICE" in
+            1) f2b_status ;;
+            2) f2b_banned | ui_page ;;
+            3) f2b_unban ;;
+            4) f2b_ban ;;
+            5) f2b_check_ip ;;
+            6) f2b_activity | ui_page ;;
+            7) f2b_install ;;
+            8) f2b_restart ;;
+            9) sg_need_root && { [[ -f $F2B_LOCAL ]] && sed 's/^/  /' "$F2B_LOCAL"; ls /etc/fail2ban/jail.d/ 2>/dev/null | sed 's/^/  jail.d: /'; } ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/updates.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Updates & packages (apt, unattended-upgrades, reboot status).
+# Every apt run: locked, non-interactive, keeps existing config files,
+# output saved to the srvguard log dir.
+# ---------------------------------------------------------------------------
+
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Use-Pty=0)
+
+upd_apt_log() { printf '%s/apt-%s.log' "$SG_LOG_DIR" "$(date +%Y%m%d-%H%M%S)"; }
+
+upd_wait_dpkg_lock() {
+    local i=0
+    while has_cmd fuser && fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; do
+        (( i == 0 )) && ui_info "Waiting for another package manager (apt/unattended-upgrades) to finish..."
+        (( ++i > 120 )) && { ui_fail "dpkg is still locked after 10 minutes"; return 1; }
+        sleep 5
+    done
+}
+
+upd_refresh() {
+    sg_need_root || return 1
+    sg_lock || return 1
+    upd_wait_dpkg_lock || { sg_unlock; return 1; }
+    local log; log=$(upd_apt_log)
+    ui_spin "Refreshing package lists" "$log" apt-get update
+    local rc=$?
+    sg_unlock
+    rm -f -- "$SG_STATE_DIR/updates.cache"
+    return "$rc"
+}
+
+upd_list() {
+    local list sec n
+    list=$(apt list --upgradable 2>/dev/null | grep -v '^Listing')
+    n=$(grep -c . <<<"$list")
+    if (( n == 0 )); then ui_ok "All packages are up to date"; return; fi
+    sec=$(grep -c -- '-security' <<<"$list")
+    ui_section "Upgradable packages: $n ($sec security)"
+    { printf 'PACKAGE\tNEW VERSION\tSOURCE\tTYPE\n'
+      awk '{split($1,a,"/"); src=a[2]; t=(src ~ /-security/)?"SECURITY":"normal"; printf "%s\t%s\t%s\t%s\n", a[1], $2, src, t}' <<<"$list" |
+      sort -t$'\t' -k4,4r -k1,1
+    } | ui_table | sed "s/SECURITY/${C_RED}SECURITY${C_RESET}/"
+    has_cmd apt-mark && [[ -n "$(apt-mark showhold 2>/dev/null)" ]] && ui_warn "Held packages (not upgraded): $(apt-mark showhold | tr '\n' ' ')"
+}
+
+upd_check() {
+    upd_refresh || return
+    upd_list | ui_page
+    if has_cmd snap && snap list >/dev/null 2>&1; then
+        local s; s=$(snap refresh --list 2>/dev/null | tail -n +2)
+        [[ -n "$s" ]] && { ui_section "Snap updates"; sed 's/^/  /' <<<"$s"; }
+    fi
+}
+
+upd_run_apt() {  # upd_run_apt "description" apt-get args...
+    local desc="$1"; shift
+    sg_need_root || return 1
+    sg_lock || return 1
+    upd_wait_dpkg_lock || { sg_unlock; return 1; }
+    local log rc; log=$(upd_apt_log)
+    sg_audit "apt start: $desc"
+    ui_info "Running: $* (log: $log)"
+    sg_low "$@" 2>&1 | tee "$log" | grep --line-buffered -E '^(Setting up|Unpacking|Removing|Get:[0-9]+|E:|W:)' | cut -c1-$(( $(ui_width) - 4 )) | sed 's/^/   /'
+    rc=${PIPESTATUS[0]}
+    sg_unlock
+    rm -f -- "$SG_STATE_DIR/updates.cache"
+    if (( rc == 0 )); then ui_ok "$desc completed"; sg_audit "apt ok: $desc"
+    else ui_fail "$desc failed (exit $rc). See $log"; sg_audit "apt FAILED rc=$rc: $desc"; fi
+    [[ -f /var/run/reboot-required ]] && ui_warn "A reboot is required to complete the update."
+    return "$rc"
+}
+
+upd_upgrade() {
+    upd_refresh || return
+    upd_list
+    local n; n=$(apt list --upgradable 2>/dev/null | grep -vc '^Listing')
+    (( n > 0 )) || return 0
+    ui_confirm "Install these $n updates (keeps your config files)?" || return
+    upd_run_apt "Package upgrade" apt-get "${APT_OPTS[@]}" upgrade
+}
+
+upd_security_only() {
+    sg_need_root || return
+    if ! has_cmd unattended-upgrade; then
+        ui_warn "unattended-upgrades is needed to install security updates only."
+        ui_hint "Use 'Configure automatic security updates' to install it."
+        return
+    fi
+    upd_refresh || return
+    local n; n=$(apt list --upgradable 2>/dev/null | grep -c -- '-security')
+    (( n > 0 )) || { ui_ok "No pending security updates"; return; }
+    ui_confirm "Install $n security update(s) now?" || return
+    upd_run_apt "Security updates" unattended-upgrade -v
+}
+
+upd_full_upgrade() {
+    upd_refresh || return
+    ui_section "Changes a full-upgrade would make"
+    apt-get -s full-upgrade 2>/dev/null | grep -E '^(Inst|Remv)' | awk '{printf "  %s %s\n", $1, $2}' | head -n 60
+    ui_confirm_word "full-upgrade may install/remove packages (e.g. new kernels)." "yes" || return
+    upd_run_apt "Full upgrade" apt-get "${APT_OPTS[@]}" full-upgrade
+}
+
+upd_cleanup() {
+    sg_need_root || return
+    ui_section "Packages that autoremove would remove"
+    local rm; rm=$(apt-get -s autoremove --purge 2>/dev/null | awk '/^Remv|^Purg/{print "  "$2}')
+    if [[ -n "$rm" ]]; then echo "$rm"; else ui_ok "No unused packages"; fi
+    ui_kv "APT cache size" "$(du -sh /var/cache/apt/archives 2>/dev/null | cut -f1)"
+    ui_confirm "Remove unused packages and clean the APT cache?" || return
+    [[ -n "$rm" ]] && upd_run_apt "Autoremove" apt-get -y autoremove --purge
+    apt-get clean && ui_ok "APT cache cleaned"
+    sg_audit "apt autoremove/clean"
+}
+
+upd_reboot_status() {
+    ui_section "Reboot status"
+    if [[ -f /var/run/reboot-required ]]; then
+        ui_fail "Reboot required"
+        [[ -r /var/run/reboot-required.pkgs ]] && ui_kv "Triggered by" "$(sort -u /var/run/reboot-required.pkgs | tr '\n' ' ')"
+    else
+        ui_ok "No reboot required"
+    fi
+    local running latest
+    running=$(uname -r)
+    latest=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's|/boot/vmlinuz-||' | sort -V | tail -n1)
+    ui_kv "Running kernel" "$running"
+    [[ -n "$latest" ]] && ui_kv "Newest installed" "$latest"
+    [[ -n "$latest" && "$latest" != "$running" ]] && ui_warn "A newer kernel is installed; reboot to use it."
+    if has_cmd needrestart && sg_is_root; then
+        local svc; svc=$(needrestart -b -r l 2>/dev/null | sed -n 's/^NEEDRESTART-SVC: //p' | tr '\n' ' ')
+        [[ -n "$svc" ]] && ui_warn "Services using outdated libraries: $svc" || ui_ok "No services need restarting"
+    fi
+}
+
+upd_reboot() {
+    sg_need_root || return
+    upd_reboot_status
+    echo
+    ui_warn "Logged-in users: $(who | awk '{print $1}' | sort -u | tr '\n' ' ')"
+    ui_confirm_word "The server will reboot NOW and all sessions will be disconnected." "$(hostname)" || { ui_info "Cancelled"; return; }
+    sg_audit "reboot requested"
+    ui_info "Rebooting in 5 seconds (Ctrl+C to abort)..."; sleep 5
+    if has_systemd; then systemctl reboot; else shutdown -r now; fi
+}
+
+upd_auto_config() {
+    sg_need_root || return
+    ui_section "Automatic security updates"
+    if ! has_cmd unattended-upgrade; then
+        ui_confirm "Install unattended-upgrades?" || return
+        upd_run_apt "Install unattended-upgrades" apt-get "${APT_OPTS[@]}" install unattended-upgrades || return
+    fi
+    local reboot="false" rtime="04:00"
+    if ui_confirm "Allow automatic reboot when an update needs it?"; then
+        reboot="true"; ui_prompt "Reboot time (HH:MM)" "04:00"
+        [[ "$UI_INPUT" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && rtime="$UI_INPUT"
+    fi
+    sg_write_file /etc/apt/apt.conf.d/20auto-upgrades 644 <<'EOF'
+// Managed by srvguard
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+    sg_write_file /etc/apt/apt.conf.d/52srvguard-unattended 644 <<EOF
+// Managed by srvguard - overrides defaults in 50unattended-upgrades
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-New-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "$reboot";
+Unattended-Upgrade::Automatic-Reboot-Time "$rtime";
+EOF
+    ui_ok "Automatic security updates enabled (daily). Auto-reboot: $reboot$( [[ $reboot == true ]] && echo " at $rtime")"
+    ui_hint "Dry-run test: unattended-upgrade --dry-run -d"
+    sg_audit "unattended-upgrades configured reboot=$reboot time=$rtime"
+}
+
+upd_history() {
+    local f=/var/log/apt/history.log
+    [[ -r "$f" ]] || { ui_info "No apt history"; return; }
+    ui_section "Recent package operations"
+    awk '/^Start-Date:/{d=$2" "$3} /^Commandline:/{c=$0; sub(/^Commandline: /,"",c)}
+         /^Requested-By:/{u=$2} /^(Install|Upgrade|Remove|Purge):/{a=$1; n=gsub(/\),/,"&")+1}
+         /^End-Date:/{printf "%s\t%s\t%s\t%s\n", d, (u?u:"-"), a" "n" pkg(s)", substr(c,1,50); u=""; a=""; c=""}' "$f" |
+        tail -n 20 | { printf 'DATE\tBY\tACTION\tCOMMAND\n'; cat; } | ui_table
+}
+
+upd_pkg_search() {
+    ui_prompt "Package name or keyword" || return
+    valid_pattern "$UI_INPUT" && [[ "$UI_INPUT" =~ ^[A-Za-z0-9.+_-]+$ ]] || { ui_fail "Invalid name"; return; }
+    ui_section "Installed packages matching '$UI_INPUT'"
+    dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' 2>/dev/null | awk -F'\t' -v p="$UI_INPUT" '$1 ~ /^ii/ && index($2,p){print $2"\t"$3}' |
+        head -n 50 | { printf 'PACKAGE\tVERSION\n'; cat; } | ui_table
+    ui_section "Available in repositories"
+    apt-cache search --names-only -- "$UI_INPUT" 2>/dev/null | head -n 20 | sed 's/^/  /'
+}
+
+upd_install_pkg() {
+    sg_need_root || return
+    ui_prompt "Package(s) to install (space separated)" || return
+    local p pk=()
+    for p in $UI_INPUT; do [[ "$p" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] && pk+=("$p") || ui_warn "Skipping invalid name: $p"; done
+    (( ${#pk[@]} )) || return
+    apt-get -s install "${pk[@]}" 2>&1 | grep -E '^(Inst|E:)' | sed 's/^/  /' | head -n 30
+    ui_confirm "Install: ${pk[*]}?" || return
+    upd_run_apt "Install ${pk[*]}" apt-get "${APT_OPTS[@]}" install "${pk[@]}"
+}
+
+upd_remove_pkg() {
+    sg_need_root || return
+    ui_prompt "Package to remove" || return
+    [[ "$UI_INPUT" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] || { ui_fail "Invalid name"; return; }
+    local sim; sim=$(apt-get -s remove -- "$UI_INPUT" 2>&1 | grep -E '^Remv' | awk '{print $2}')
+    [[ -z "$sim" ]] && { ui_info "Nothing to remove"; return; }
+    ui_warn "Will remove: $(tr '\n' ' ' <<<"$sim")"
+    if grep -qxE 'openssh-server|sudo|systemd|apt|ufw|fail2ban|linux-image-.*|grub.*|netplan.io|cloud-init' <<<"$sim"; then
+        ui_confirm_word "This removes critical packages!" "remove" || return
+    else
+        ui_confirm "Proceed?" || return
+    fi
+    upd_run_apt "Remove $UI_INPUT" apt-get -y remove -- "$UI_INPUT"
+}
+
+upd_menu() {
+    while true; do
+        ui_clear; ui_header "Updates & Packages" "$(sys_os_name)"
+        ui_menu "Updates" \
+            "1|Check for updates" "2|Upgrade all packages" "3|Install security updates only" "4|Full upgrade (dist-upgrade)" \
+            "5|Remove unused packages & clean cache" "6|Reboot status / services to restart" "7|Configure automatic security updates" \
+            "8|Update history" "9|Search packages" "10|Install a package" "11|Remove a package" "12|Reboot server"
+        case "$UI_CHOICE" in
+            1) upd_check ;;
+            2) upd_upgrade ;;
+            3) upd_security_only ;;
+            4) upd_full_upgrade ;;
+            5) upd_cleanup ;;
+            6) upd_reboot_status ;;
+            7) upd_auto_config ;;
+            8) upd_history ;;
+            9) upd_pkg_search ;;
+            10) upd_install_pkg ;;
+            11) upd_remove_pkg ;;
+            12) upd_reboot ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/services.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - systemd service control.
+# ---------------------------------------------------------------------------
+
+SVC_CRITICAL='^(ssh|sshd|systemd-.*|dbus|dbus-broker|networking|NetworkManager|systemd-networkd|systemd-resolved|cron|rsyslog|ufw|fail2ban|getty@.*|serial-getty@.*)\.service$'
+
+svc_need() {
+    has_systemd || { ui_fail "systemd is not running on this system."; return 1; }
+}
+
+svc_norm() {  # normalise a unit name; echoes it or fails
+    local u="$1"
+    valid_unit "$u" || return 1
+    [[ "$u" == *.* ]] || u="$u.service"
+    printf '%s' "$u"
+}
+
+svc_ask_unit() {
+    ui_prompt "Service name (e.g. nginx)" || return 1
+    SVC_UNIT=$(svc_norm "$UI_INPUT") || { ui_fail "Invalid unit name"; return 1; }
+    if ! systemctl list-unit-files --no-legend -- "$SVC_UNIT" 2>/dev/null | grep -q . &&
+       ! systemctl list-units --all --no-legend -- "$SVC_UNIT" 2>/dev/null | grep -q .; then
+        ui_fail "Unit $SVC_UNIT not found"; return 1
+    fi
+}
+
+svc_list_running() {
+    svc_need || return
+    ui_section "Running services"
+    { printf 'SERVICE\tSTATE\tDESCRIPTION\n'
+      systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null |
+        awk '{d=""; for(i=5;i<=NF;i++) d=d" "$i; printf "%s\t%s\t%s\n", $1, $4, substr(d,2,50)}'
+    } | ui_table
+}
+
+svc_list_failed() {
+    svc_need || return
+    local f; f=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null)
+    if [[ -z "$f" ]]; then ui_ok "No failed units"; return; fi
+    ui_section "Failed units"
+    { printf 'UNIT\tLOAD\tACTIVE\tSUB\n'; awk '{printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}' <<<"$f"; } | ui_table
+    if sg_is_root && ui_confirm "Show last log lines for each failed unit?"; then
+        local u; for u in $(awk '{print $1}' <<<"$f"); do
+            ui_section "$u"; journalctl -u "$u" -n 8 --no-pager -q 2>/dev/null | sed 's/^/  /'
+        done
+    fi
+    if sg_is_root && ui_confirm "Reset failed state (systemctl reset-failed)?"; then
+        systemctl reset-failed && ui_ok "Reset" && sg_audit "systemctl reset-failed"
+    fi
+}
+
+svc_enabled() {
+    svc_need || return
+    ui_section "Enabled at boot"
+    systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null | awk '{print "  "$1}' | column -c "$(ui_width)" 2>/dev/null
+}
+
+svc_status() {
+    svc_need || return
+    svc_ask_unit || return
+    systemctl status --no-pager -n 15 -- "$SVC_UNIT" 2>&1 | sed 's/^/  /'
+}
+
+svc_logs() {
+    svc_need || return
+    svc_ask_unit || return
+    ui_prompt "Lines" 50; valid_int "$UI_INPUT" || UI_INPUT=50
+    journalctl -u "$SVC_UNIT" -n "$UI_INPUT" --no-pager -q 2>&1 | ui_page
+}
+
+svc_action() {
+    svc_need || return
+    sg_need_root || return
+    svc_ask_unit || return
+    local u="$SVC_UNIT"
+    ui_kv "Unit" "$u"
+    ui_kv "Active" "$(systemctl is-active -- "$u" 2>/dev/null)"
+    ui_kv "Enabled" "$(systemctl is-enabled -- "$u" 2>/dev/null)"
+    ui_menu "Action for $u" "1|Start" "2|Stop" "3|Restart" "4|Reload" "5|Enable at boot" "6|Disable at boot" "7|Enable + start now"
+    local act
+    case "$UI_CHOICE" in
+        1) act=start ;; 2) act=stop ;; 3) act=restart ;; 4) act=reload ;;
+        5) act=enable ;; 6) act=disable ;; 7) act="enable --now" ;;
+        *) return ;;
+    esac
+    if [[ "$u" =~ $SVC_CRITICAL ]] && [[ "$act" =~ ^(stop|disable|restart)$ ]]; then
+        ui_confirm_word "$u is a critical service. '$act' may cut your access or break the system." "$act" || return
+    else
+        ui_confirm "Run: systemctl $act $u ?" || return
+    fi
+    # shellcheck disable=SC2086
+    if systemctl $act -- "$u"; then
+        ui_ok "systemctl $act $u: done"; sg_audit "systemctl $act $u"
+    else
+        ui_fail "systemctl $act $u failed"
+        journalctl -u "$u" -n 10 --no-pager -q 2>/dev/null | sed 's/^/   /'
+    fi
+    ui_kv "Now" "$(systemctl is-active -- "$u" 2>/dev/null)"
+}
+
+svc_timers() {
+    svc_need || return
+    ui_section "Scheduled timers"
+    systemctl list-timers --no-pager 2>/dev/null | head -n -3 | cut -c1-"$(ui_width)" | sed 's/^/  /'
+    ui_section "Cron"
+    grep -hvE '^\s*(#|$)' /etc/crontab /etc/cron.d/* 2>/dev/null | grep -vE '^[A-Z_]+=' | sed 's/^/  /' | head -n 30
+}
+
+svc_resources() {
+    svc_need || return
+    ui_section "Memory per service (top 15)"
+    { printf 'SERVICE\tMEMORY\n'
+      systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' |
+      while read -r u; do
+          m=$(systemctl show -p MemoryCurrent --value -- "$u" 2>/dev/null)
+          [[ "$m" =~ ^[0-9]+$ ]] && printf '%s\t%s\n' "$m" "$u"
+      done | sort -rn | head -n 15 | while IFS=$'\t' read -r m u; do printf '%s\t%s\n' "$u" "$(human_bytes "$m")"; done
+    } | ui_table
+}
+
+svc_menu() {
+    while true; do
+        ui_clear; ui_header "Services" "systemd service control"
+        ui_menu "Services" \
+            "1|Running services" "2|Failed units" "3|Enabled at boot" "4|Service status" \
+            "5|Start / stop / restart / enable" "6|Service logs" "7|Timers & cron jobs" "8|Memory per service"
+        case "$UI_CHOICE" in
+            1) svc_list_running | ui_page ;;
+            2) svc_list_failed ;;
+            3) svc_enabled | ui_page ;;
+            4) svc_status ;;
+            5) svc_action ;;
+            6) svc_logs ;;
+            7) svc_timers | ui_page ;;
+            8) svc_resources ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/network.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Network overview, connections and UFW firewall management.
+# All firewall changes include anti-lockout protection for SSH.
+# ---------------------------------------------------------------------------
+
+net_overview() {
+    ui_section "Interfaces"
+    if has_cmd ip; then ip -br -c=never addr 2>/dev/null | sed 's/^/  /' || ip -br addr | sed 's/^/  /'; fi
+    ui_section "Routing & DNS"
+    ui_kv "Default route" "$(ip route show default 2>/dev/null | head -n1)"
+    local dns=""
+    if has_cmd resolvectl; then dns=$(resolvectl dns 2>/dev/null | awk -F: 'NF>1 && $2!=""{print $2}' | xargs)
+    fi
+    [[ -z "$dns" ]] && dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null | xargs)
+    ui_kv "DNS servers" "${dns:-unknown}"
+    ui_kv "Hostname" "$(hostname -f 2>/dev/null || hostname)"
+    ui_section "Traffic since boot"
+    { printf 'IFACE\tRX\tTX\n'
+      awk -F'[: ]+' 'NR>2 && $2!="lo"{print $2"\t"$3"\t"$11}' /proc/net/dev |
+        while IFS=$'\t' read -r i r t; do printf '%s\t%s\t%s\n' "$i" "$(human_bytes "$r")" "$(human_bytes "$t")"; done
+    } | ui_table
+}
+
+net_listening() {
+    ui_section "Listening ports"
+    sg_is_root || ui_hint "Run as root to see the owning process of every socket."
+    { printf 'PROTO\tADDRESS\tPORT\tEXPOSURE\tPROCESS\n'
+      ss -Hltnup 2>/dev/null | awk '{
+          a=$5; port=a; sub(/.*:/,"",port); addr=a; sub(/:[^:]*$/,"",addr);
+          p=$0; if (match(p, /users:\(\("[^"]+"/)) { p=substr(p, RSTART+9, RLENGTH-10) } else p="-";
+          ex=(addr ~ /^(0\.0\.0\.0|\*|\[::\]|::)$/) ? "PUBLIC" : ((addr ~ /^(127\.|\[::1\]|::1)/) ? "local" : "iface");
+          printf "%s\t%s\t%s\t%s\t%s\n", $1, addr, port, ex, p }' | sort -t$'\t' -k3,3n -u
+    } | ui_table | sed "s/PUBLIC/${C_YELLOW}PUBLIC${C_RESET}/"
+}
+
+net_connections() {
+    ui_section "Established connections by remote IP (top 15)"
+    local est; est=$(ss -Htn state established 2>/dev/null)
+    ui_kv "Established TCP" "$(grep -c . <<<"$est")"
+    ui_kv "SYN-RECV (half-open)" "$(ss -Htn state syn-recv 2>/dev/null | grep -c .)"
+    { printf 'CONNECTIONS\tREMOTE IP\n'
+      awk '{a=$4; sub(/:[^:]*$/,"",a); gsub(/^\[|\]$/,"",a); sub(/^::ffff:/,"",a); print a}' <<<"$est" | grep . |
+        sort | uniq -c | sort -rn | head -n 15 | awk '{print $1"\t"$2}'
+    } | ui_table
+    ui_hint "Many connections from one IP can indicate abuse; ban it via Fail2ban > Ban an IP."
+}
+
+net_test() {
+    ui_menu "Connectivity test" "1|Ping a host" "2|DNS lookup" "3|Check a remote TCP port" "4|Trace route"
+    local c="$UI_CHOICE" host port
+    [[ "$c" =~ ^[1-4]$ ]] || return
+    ui_prompt "Host or IP" "1.1.1.1" || return
+    host="$UI_INPUT"; valid_hostname "$host" || { ui_fail "Invalid host"; return; }
+    case "$c" in
+        1) ping -c 4 -W 2 -- "$host" 2>&1 | sed 's/^/  /' ;;
+        2) getent ahosts "$host" | awk '{print "  "$1}' | sort -u ;;
+        3) ui_prompt "Port" 443 || return; port="$UI_INPUT"; valid_port "$port" || { ui_fail "Invalid port"; return; }
+           if timeout 4 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then ui_ok "$host:$port is reachable"
+           else ui_fail "$host:$port is NOT reachable"; fi ;;
+        4) if has_cmd tracepath; then tracepath -m 20 -- "$host" 2>&1 | sed 's/^/  /'
+           elif has_cmd traceroute; then traceroute -m 20 -- "$host" 2>&1 | sed 's/^/  /'
+           else ui_info "Install 'iputils-tracepath' for this feature"; fi ;;
+    esac
+}
+
+# --- UFW ---------------------------------------------------------------------
+ufw_need() {
+    sg_need_root || return 1
+    has_cmd ufw || { ui_warn "UFW is not installed. Use 'Set up UFW firewall'."; return 1; }
+}
+
+ufw_active() { ufw status 2>/dev/null | grep -q '^Status: active'; }
+
+fw_status() {
+    sg_need_root || return
+    if has_cmd ufw; then
+        ui_section "UFW"
+        ufw status verbose 2>&1 | sed 's/^/  /'
+    elif has_cmd nft; then
+        ui_section "nftables"
+        nft list ruleset 2>&1 | head -n 60 | sed 's/^/  /'
+    else
+        ui_section "iptables"
+        iptables -S 2>&1 | head -n 60 | sed 's/^/  /'
+    fi
+}
+
+fw_rule_spec() {  # prompts port/proto/source; sets FW_SPEC array
+    FW_SPEC=()
+    ui_prompt "Port or range (e.g. 80, 8000:8100)" || return 1
+    local port="$UI_INPUT" proto from
+    if [[ "$port" =~ ^([0-9]+):([0-9]+)$ ]]; then
+        valid_port "${BASH_REMATCH[1]}" && valid_port "${BASH_REMATCH[2]}" || { ui_fail "Invalid range"; return 1; }
+    else
+        valid_port "$port" || { ui_fail "Invalid port"; return 1; }
+    fi
+    ui_prompt "Protocol (tcp/udp/any)" tcp; proto="$UI_INPUT"
+    [[ "$proto" =~ ^(tcp|udp|any)$ ]] || { ui_fail "Invalid protocol"; return 1; }
+    [[ "$port" == *:* && "$proto" == any ]] && { ui_fail "Port ranges need tcp or udp"; return 1; }
+    ui_prompt "Source IP/CIDR (empty = anywhere)" ""; from="$UI_INPUT"
+    if [[ -n "$from" ]]; then valid_cidr "$from" || { ui_fail "Invalid source"; return 1; }; fi
+    if [[ -n "$from" ]]; then
+        FW_SPEC=(from "$from" to any port "$port")
+        [[ "$proto" != any ]] && FW_SPEC+=(proto "$proto")
+    else
+        if [[ "$proto" == any ]]; then FW_SPEC=("$port"); else FW_SPEC=("$port/$proto"); fi
+    fi
+}
+
+fw_allow() {
+    ufw_need || return
+    fw_rule_spec || return
+    ui_confirm "ufw allow ${FW_SPEC[*]} ?" || return
+    ufw allow "${FW_SPEC[@]}" 2>&1 | sed 's/^/  /' && sg_audit "ufw allow ${FW_SPEC[*]}"
+}
+
+fw_deny() {
+    ufw_need || return
+    fw_rule_spec || return
+    local p; for p in $(sg_ssh_ports); do
+        if [[ " ${FW_SPEC[*]} " == *" $p "* || " ${FW_SPEC[*]} " == *" $p/"* ]]; then
+            ui_confirm_word "Port $p is your SSH port! Denying it can lock you out." "deny" || return
+        fi
+    done
+    ui_confirm "ufw deny ${FW_SPEC[*]} ?" || return
+    ufw deny "${FW_SPEC[@]}" 2>&1 | sed 's/^/  /' && sg_audit "ufw deny ${FW_SPEC[*]}"
+}
+
+fw_delete() {
+    ufw_need || return
+    ufw status numbered 2>&1 | sed 's/^/  /'
+    ui_prompt "Rule number to delete" || return
+    valid_int "$UI_INPUT" || { ui_fail "Invalid number"; return; }
+    local n="$UI_INPUT" rule p
+    rule=$(ufw status numbered | grep -E "^\[ *$n\]")
+    [[ -z "$rule" ]] && { ui_fail "No such rule"; return; }
+    for p in $(sg_ssh_ports); do
+        if grep -qE "^\[ *$n\] +$p(/tcp)?[ (].*(ALLOW|LIMIT)" <<<"$rule"; then
+            ui_confirm_word "This rule allows your SSH port $p. Deleting it may lock you out." "delete" || return
+        fi
+    done
+    ui_info "Deleting: $rule"
+    ui_confirm "Confirm delete?" || return
+    ufw --force delete "$n" 2>&1 | sed 's/^/  /' && sg_audit "ufw delete rule: $rule"
+}
+
+fw_setup() {
+    sg_need_root || return
+    ui_section "UFW firewall setup (anti-lockout)"
+    if ! has_cmd ufw; then
+        ui_confirm "Install ufw?" || return
+        sg_lock || return; apt-get install -y ufw 2>&1 | tail -n 2 | sed 's/^/  /'; sg_unlock
+        has_cmd ufw || { ui_fail "Install failed"; return; }
+        sg_audit "installed ufw"
+    fi
+    local ports p extra=() me
+    ports=$(sg_ssh_ports); me=$(sg_my_ip)
+    ui_info "Detected SSH port(s): $ports (will be allowed with rate limiting)"
+    [[ -n "$me" ]] && ui_info "Your current IP: $me"
+    ui_confirm "Also allow HTTP/HTTPS (80, 443)?" && extra+=(80/tcp 443/tcp)
+    ui_prompt "Other ports to allow (space separated, e.g. 51820/udp)" ""
+    for p in $UI_INPUT; do
+        if [[ "$p" =~ ^([0-9]+)(/(tcp|udp))?$ ]] && valid_port "${BASH_REMATCH[1]}"; then extra+=("$p"); else ui_warn "Skipping invalid: $p"; fi
+    done
+    ui_section "Plan"
+    printf '  ufw default deny incoming\n  ufw default allow outgoing\n'
+    for p in $ports; do printf '  ufw limit %s/tcp   (SSH, rate limited)\n' "$p"; done
+    for p in "${extra[@]}"; do printf '  ufw allow %s\n' "$p"; done
+    printf '  ufw enable\n'
+    ui_confirm "Apply firewall plan?" || return
+    ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null
+    for p in $ports; do ufw limit "$p/tcp" >/dev/null; done
+    for p in "${extra[@]}"; do ufw allow "$p" >/dev/null; done
+    # final anti-lockout verification BEFORE enabling
+    for p in $ports; do
+        if ! ufw show added 2>/dev/null | grep -qE "(limit|allow) $p/tcp"; then
+            ui_fail "SSH rule for port $p missing - aborting before enable"; return 1
+        fi
+    done
+    ufw --force enable 2>&1 | sed 's/^/  /'
+    sg_audit "ufw setup: ssh=$ports extra=${extra[*]}"
+    ufw status verbose | sed 's/^/  /'
+}
+
+fw_toggle() {
+    ufw_need || return
+    if ufw_active; then
+        ui_confirm_word "Disable the firewall? The server will be fully exposed." "disable" || return
+        ufw disable && sg_audit "ufw disable"
+    else
+        local p; for p in $(sg_ssh_ports); do
+            ufw show added 2>/dev/null | grep -qE "(limit|allow) $p(/tcp)?\b" || {
+                ui_fail "No allow rule for SSH port $p. Use 'Set up UFW' first."; return; }
+        done
+        ufw --force enable && sg_audit "ufw enable"
+    fi
+}
+
+net_menu() {
+    while true; do
+        ui_clear; ui_header "Network & Firewall" "$(hostname)"
+        ui_menu "Network" \
+            "1|Interfaces, routes, DNS" "2|Listening ports" "3|Active connections" "4|Live bandwidth" \
+            "5|Connectivity test" "6|Firewall status" "7|Set up UFW firewall (safe)" "8|Allow a port" \
+            "9|Deny a port" "10|Delete a firewall rule" "11|Enable / disable UFW"
+        case "$UI_CHOICE" in
+            1) net_overview ;;
+            2) net_listening | ui_page ;;
+            3) net_connections ;;
+            4) ui_info "Sampling 3 seconds..."; sys_net_rates 3 ;;
+            5) net_test ;;
+            6) fw_status | ui_page ;;
+            7) fw_setup ;;
+            8) fw_allow ;;
+            9) fw_deny ;;
+            10) fw_delete ;;
+            11) fw_toggle ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/users.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Users & access: accounts, sudoers, SSH keys, lock/unlock.
+# ---------------------------------------------------------------------------
+
+usr_list() {
+    ui_section "Login-capable accounts"
+    { printf 'USER\tUID\tGROUPS\tSHELL\tPASSWORD\tLAST LOGIN\n'
+      awk -F: '($3>=1000 && $3<65534) || $3==0 {print $1":"$3":"$7}' /etc/passwd |
+      while IFS=: read -r u uid sh; do
+          [[ "$sh" =~ (nologin|false)$ ]] && continue
+          local pw="?" ll
+          if sg_is_root; then
+              case "$(passwd -S -- "$u" 2>/dev/null | awk '{print $2}')" in
+                  P) pw="set" ;; L) pw="LOCKED" ;; NP) pw="EMPTY!" ;; *) pw="?" ;;
+              esac
+          fi
+          ll=$(lastlog -u "$u" 2>/dev/null | awk 'NR==2{ if ($0 ~ /Never logged in/) print "never"; else if (NF>=6) print $(NF-4), $(NF-3), $(NF-2), $NF }')
+          printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "$uid" "$(id -nG -- "$u" 2>/dev/null | tr ' ' ',' | cut -c1-30)" "${sh##*/}" "$pw" "${ll:--}"
+      done
+    } | ui_table | sed -e "s/EMPTY!/${C_RED}EMPTY!${C_RESET}/" -e "s/LOCKED/${C_YELLOW}LOCKED${C_RESET}/"
+}
+
+usr_sudoers() {
+    ui_section "Administrators"
+    local g; for g in sudo admin wheel; do
+        getent group "$g" >/dev/null && ui_kv "group $g" "$(getent group "$g" | cut -d: -f4 | tr ',' ' ')"
+    done
+    if sg_is_root; then
+        ui_section "sudoers rules"
+        grep -hvE '^\s*(#|$|Defaults)' /etc/sudoers /etc/sudoers.d/* 2>/dev/null | sed 's/^/  /' |
+            sed "s/NOPASSWD/${C_YELLOW}NOPASSWD${C_RESET}/"
+        visudo -c >/dev/null 2>&1 && ui_ok "sudoers syntax valid" || ui_fail "sudoers syntax errors! (visudo -c)"
+    fi
+}
+
+usr_ask() {
+    ui_prompt "Username" || return 1
+    valid_username "$UI_INPUT" && id -- "$UI_INPUT" >/dev/null 2>&1 || { ui_fail "No such user"; return 1; }
+    USR_NAME="$UI_INPUT"
+}
+
+usr_keys() {
+    usr_ask || return
+    local home f; home=$(getent passwd "$USR_NAME" | cut -d: -f6); f="$home/.ssh/authorized_keys"
+    if [[ ! -r "$f" ]]; then ui_info "No readable $f"; return; fi
+    ui_section "Authorized keys for $USR_NAME"
+    local n=0 line fp
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        n=$((n+1))
+        fp=$(ssh-keygen -lf /dev/stdin <<<"$line" 2>/dev/null) || fp="(unparseable entry)"
+        printf '  %s%2d)%s %s\n' "$C_CYAN" "$n" "$C_RESET" "$fp"
+        [[ "$line" == *'command="'* || "$line" == *'from="'* ]] && printf '      %soptions: %s%s\n' "$C_GRAY" "${line%% ssh-*}" "$C_RESET"
+    done < "$f"
+    (( n == 0 )) && ui_info "File is empty"
+    ui_kv "Permissions" "$(stat -c '%a %U:%G' -- "$home/.ssh") (.ssh)  $(stat -c '%a %U:%G' -- "$f") (authorized_keys)"
+}
+
+usr_add_key() {
+    sg_need_root || return
+    usr_ask || return
+    ui_prompt "Paste the PUBLIC key (ssh-ed25519 AAAA... comment)" || return
+    local key="$UI_INPUT" home grp
+    [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)\ [A-Za-z0-9+/=]+(\ .*)?$ ]] ||
+        { ui_fail "That does not look like an OpenSSH public key"; return; }
+    [[ "$key" == *PRIVATE* ]] && { ui_fail "Never paste private keys!"; return; }
+    ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || { ui_fail "Invalid key"; return; }
+    [[ "$key" == ssh-rsa* ]] && (( $(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $1}') < 3072 )) && ui_warn "RSA key shorter than 3072 bits; ed25519 recommended."
+    home=$(getent passwd "$USR_NAME" | cut -d: -f6); grp=$(id -gn -- "$USR_NAME")
+    install -d -m 700 -o "$USR_NAME" -g "$grp" -- "$home/.ssh"
+    if [[ -f "$home/.ssh/authorized_keys" ]] && grep -qF -- "$(awk '{print $2}' <<<"$key")" "$home/.ssh/authorized_keys"; then
+        ui_info "Key already present"; return
+    fi
+    printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
+    chown "$USR_NAME:$grp" -- "$home/.ssh/authorized_keys"; chmod 600 -- "$home/.ssh/authorized_keys"
+    ui_ok "Key added for $USR_NAME: $(ssh-keygen -lf /dev/stdin <<<"$key")"
+    sg_audit "ssh key added user=$USR_NAME fp=$(ssh-keygen -lf /dev/stdin <<<"$key" | awk '{print $2}')"
+}
+
+usr_lock() {
+    sg_need_root || return
+    usr_ask || return
+    local u="$USR_NAME"
+    [[ "$u" == root ]] && { ui_fail "Refusing to lock root (use SSH hardening instead)"; return; }
+    [[ "$u" == "$(sg_actor)" ]] && { ui_fail "Refusing to lock your own account"; return; }
+    ui_info "Locking disables the password AND sets the account expired (also blocks SSH keys)."
+    ui_confirm "Lock account '$u'?" || return
+    usermod -L -e 1 -- "$u" && ui_ok "Account $u locked" && sg_audit "user locked: $u"
+    if who | awk '{print $1}' | grep -qxF -- "$u"; then
+        ui_warn "$u is logged in right now."
+        ui_confirm "Terminate their sessions?" && pkill -KILL -u "$u" && sg_audit "sessions killed: $u"
+    fi
+}
+
+usr_unlock() {
+    sg_need_root || return
+    usr_ask || return
+    ui_confirm "Unlock account '$USR_NAME'?" || return
+    usermod -U -e '' -- "$USR_NAME" 2>/dev/null || usermod -e '' -- "$USR_NAME"
+    ui_ok "Account $USR_NAME unlocked"; sg_audit "user unlocked: $USR_NAME"
+    passwd -S -- "$USR_NAME" 2>/dev/null | grep -q ' NP ' && ui_warn "User has no password set (key login only)."
+}
+
+usr_add_admin() {
+    sg_need_root || return
+    ui_section "Create an administrator account"
+    ui_prompt "New username" || return
+    local u="$UI_INPUT"
+    valid_username "$u" || { ui_fail "Invalid username (lowercase letters, digits, - _)"; return; }
+    id -- "$u" >/dev/null 2>&1 && { ui_fail "User exists"; return; }
+    ui_confirm "Create '$u' and add to the sudo group?" || return
+    useradd -m -s /bin/bash -G sudo -- "$u" || { ui_fail "useradd failed"; return; }
+    chmod 750 -- "/home/$u" 2>/dev/null
+    sg_audit "admin user created: $u"
+    ui_ok "User $u created"
+    if ui_confirm "Set a password now (needed for sudo)?"; then passwd -- "$u"; fi
+    ui_info "Now add their SSH public key (next step)."
+    USR_NAME="$u"
+    ui_prompt "Paste PUBLIC key (or leave empty to skip)" "" || return
+    if [[ -n "$UI_INPUT" ]]; then
+        local key="$UI_INPUT"
+        if ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 && [[ "$key" != *PRIVATE* ]]; then
+            install -d -m 700 -o "$u" -g "$u" -- "/home/$u/.ssh"
+            printf '%s\n' "$key" > "/home/$u/.ssh/authorized_keys"
+            chown "$u:$u" "/home/$u/.ssh/authorized_keys"; chmod 600 "/home/$u/.ssh/authorized_keys"
+            ui_ok "Key installed"; sg_audit "ssh key added user=$u"
+        else
+            ui_fail "Invalid public key - add it later via 'Add SSH key'"
+        fi
+    fi
+}
+
+usr_aging() {
+    usr_ask || return
+    sg_need_root || return
+    chage -l -- "$USR_NAME" | sed 's/^/  /'
+}
+
+usr_menu() {
+    while true; do
+        ui_clear; ui_header "Users & Access" "Accounts, sudo rights and SSH keys"
+        ui_menu "Users" \
+            "1|List accounts" "2|Administrators & sudoers" "3|Who is logged in" "4|Show a user's SSH keys" \
+            "5|Add SSH key to a user" "6|Lock a user" "7|Unlock a user" "8|Create admin user" "9|Password aging info"
+        case "$UI_CHOICE" in
+            1) usr_list ;;
+            2) usr_sudoers | ui_page ;;
+            3) w 2>/dev/null | sed 's/^/  /' ;;
+            4) usr_keys ;;
+            5) usr_add_key ;;
+            6) usr_lock ;;
+            7) usr_unlock ;;
+            8) usr_add_admin ;;
+            9) usr_aging ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/filesystem.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Filesystem & disk management, cleanup assistant, /etc backups.
+# Scans run with low CPU/IO priority and never cross filesystems (-xdev).
+# ---------------------------------------------------------------------------
+
+fs_ask_dir() {  # fs_ask_dir "prompt" default -> FS_DIR
+    ui_prompt "$1" "${2:-/}" || return 1
+    FS_DIR=$(valid_dir "$UI_INPUT") || { ui_fail "Not a valid directory (or a virtual fs like /proc)"; return 1; }
+}
+
+fs_usage() {
+    ui_section "Disk usage"
+    df -P -T -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{gsub(/%/,"",$6); print $7, $6, $2, $3, $4, $5, $1}' |
+    while read -r mnt pct type size used avail dev; do
+        ui_meter "$mnt" "$pct" "$(human_bytes $(( used * 1024 )))/$(human_bytes $(( size * 1024 ))) $type $dev"
+    done
+    ui_section "Inode usage"
+    df -P -i -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $2>0{gsub(/%/,"",$5); print $6, $5, $3, $2}' |
+    while read -r mnt pct used total; do ui_meter "$mnt" "$pct" "$used / $total inodes"; done
+    local ro; ro=$(findmnt -rno TARGET,OPTIONS -t ext4,xfs,btrfs 2>/dev/null | awk '$2 ~ /(^|,)ro(,|$)/{print $1}')
+    [[ -n "$ro" ]] && ui_fail "Read-only filesystems (possible disk errors!): $ro"
+}
+
+fs_big_dirs() {
+    fs_ask_dir "Directory to analyse" "/" || return
+    ui_info "Scanning $FS_DIR (same filesystem only, low priority)..."
+    ui_section "Largest directories in $FS_DIR"
+    { printf 'SIZE\tDIRECTORY\n'
+      sg_low du -x -h --max-depth=1 -- "$FS_DIR" 2>/dev/null | sort -rh | head -n 20 | awk -F'\t' '{print $1"\t"$2}'
+    } | ui_table
+}
+
+fs_big_files() {
+    fs_ask_dir "Directory to search" "/" || return
+    ui_prompt "Minimum size in MB" 100; local min="$UI_INPUT"
+    valid_int "$min" || min=100
+    ui_section "Files larger than ${min}MB in $FS_DIR"
+    { printf 'SIZE\tMODIFIED\tFILE\n'
+      sg_low find "$FS_DIR" -xdev -type f -size +"${min}"M -printf '%s\t%TY-%Tm-%Td\t%p\n' 2>/dev/null |
+        sort -t$'\t' -k1,1rn | head -n 30 |
+        while IFS=$'\t' read -r s d p; do printf '%s\t%s\t%s\n' "$(human_bytes "$s")" "$d" "$p"; done
+    } | ui_table
+}
+
+fs_recent() {
+    fs_ask_dir "Directory" "/etc" || return
+    ui_prompt "Modified within last N minutes" 60; local m="$UI_INPUT"
+    valid_int "$m" || m=60
+    ui_section "Files modified in the last $m minutes under $FS_DIR"
+    { printf 'MODIFIED\tOWNER\tMODE\tFILE\n'
+      sg_low find "$FS_DIR" -xdev -type f -mmin -"$m" -printf '%TY-%Tm-%Td %TH:%TM\t%u\t%m\t%p\n' 2>/dev/null |
+        sort -r | head -n "$SG_MAX_RESULTS"
+    } | ui_table | ui_page
+}
+
+fs_inspect() {
+    ui_prompt "File or directory path" || return
+    local p="$UI_INPUT"
+    [[ -e "$p" && "$p" != *$'\n'* ]] || { ui_fail "Path not found"; return; }
+    ui_section "$p"
+    stat -- "$p" | sed 's/^/  /'
+    has_cmd getfacl && getfacl -p -- "$p" 2>/dev/null | grep -vE '^#|^$' | sed 's/^/  acl: /'
+    has_cmd lsattr && [[ -f "$p" || -d "$p" ]] && lsattr -d -- "$p" 2>/dev/null | sed 's/^/  attr: /'
+    [[ -f "$p" ]] && has_cmd file && ui_kv "Type" "$(file -b -- "$p")"
+    [[ -f "$p" ]] && has_cmd dpkg && ui_kv "Package" "$(dpkg -S -- "$p" 2>/dev/null | cut -d: -f1 || echo 'not from a package')"
+    if [[ -d "$p" ]]; then ui_section "Contents"; ls -lah --group-directories-first -- "$p" | head -n 40 | sed 's/^/  /'; fi
+}
+
+fs_cleanup() {
+    sg_need_root || return
+    ui_section "Cleanup assistant - reclaimable space"
+    local apt_c jr old_logs old_tmp
+    apt_c=$(du -sb /var/cache/apt/archives 2>/dev/null | cut -f1)
+    jr=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]?B?' | head -n1)
+    old_logs=$(find /var/log -xdev -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    old_tmp=$(find /tmp /var/tmp -xdev -type f -atime +10 -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    ui_kv "1) APT cache" "$(human_bytes "${apt_c:-0}")"
+    ui_kv "2) Journal logs" "${jr:-n/a}"
+    ui_kv "3) Rotated logs" "$(human_bytes "$old_logs")"
+    ui_kv "4) Old temp files" "$(human_bytes "$old_tmp") (not accessed for 10+ days)"
+    ui_kv "5) Unused packages" "$(apt-get -s autoremove 2>/dev/null | grep -c '^Remv') package(s)"
+    has_cmd snap && ui_kv "6) Old snap revisions" "$(snap list --all 2>/dev/null | awk '/disabled/' | grep -c .) revision(s)"
+    has_cmd docker && ui_kv "7) Docker" "$(docker system df 2>/dev/null | awk 'NR>1{print $1": "$NF}' | tr '\n' ' ')"
+    ui_prompt "Clean which items (e.g. 1 2 3, empty = none)" "" || return
+    local i
+    for i in $UI_INPUT; do
+        case "$i" in
+            1) apt-get clean && ui_ok "APT cache cleaned" ;;
+            2) ui_prompt "Keep journal size" "200M"; [[ "$UI_INPUT" =~ ^[0-9]+[KMG]$ ]] || UI_INPUT=200M
+               journalctl --vacuum-size="$UI_INPUT" 2>&1 | tail -n1 | sed 's/^/  /' ;;
+            3) ui_confirm "Delete rotated/compressed logs in /var/log?" &&
+               find /var/log -xdev -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete && ui_ok "Rotated logs removed" ;;
+            4) ui_confirm "Delete files in /tmp and /var/tmp not accessed for 10+ days?" &&
+               { find /tmp /var/tmp -xdev -type f -atime +10 ! -name '.X*' ! -path '*/systemd-private-*' -delete 2>/dev/null; ui_ok "Old temp files removed"; } ;;
+            5) apt-get -y autoremove --purge 2>&1 | tail -n 2 | sed 's/^/  /' ;;
+            6) has_cmd snap && snap list --all | awk '/disabled/{print $1, $3}' | while read -r n r; do snap remove "$n" --revision="$r"; done ;;
+            7) has_cmd docker && ui_confirm "Run 'docker system prune' (stopped containers, dangling images, unused networks)?" && docker system prune -f ;;
+            *) ui_warn "Unknown item $i" ;;
+        esac
+        sg_audit "cleanup item=$i"
+    done
+}
+
+fs_mounts() {
+    ui_section "Mounted filesystems"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS -t nosysfs,noproc,nodevtmpfs,nocgroup2,nocgroup,nosecurityfs,nodebugfs,notracefs,nobpf,nopstore,noconfigfs,nofusectl,nomqueue,nohugetlbfs,noautofs,nobinfmt_misc,nosquashfs 2>/dev/null |
+        awk '{printf "%s\t%s\t%s\t%s\n", $1, $2, $3, substr($4,1,50)}' | { printf 'MOUNT\tSOURCE\tTYPE\tOPTIONS\n'; cat; } | ui_table
+    ui_section "Block devices"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null | sed 's/^/  /'
+    if [[ -r /var/log/kern.log ]] || has_cmd journalctl; then
+        local e; e=$(journalctl -k -p err --no-pager -q 2>/dev/null | grep -iE 'I/O error|EXT4-fs error|XFS.*(error|corrupt)|blk_update_request' | tail -n 5)
+        [[ -n "$e" ]] && { ui_fail "Disk errors in kernel log:"; sed 's/^/   /' <<<"$e"; }
+    fi
+}
+
+fs_backup_etc() {
+    sg_need_root || return
+    local f; f="$SG_BACKUP_DIR/etc-$(hostname)-$(date +%Y%m%d-%H%M%S).tar.gz"
+    local free; free=$(df -k --output=avail "$SG_BACKUP_DIR" | tail -n1 | tr -d " ")
+    (( free < 102400 )) && { ui_fail "Less than 100MB free; not creating backup"; return; }
+    ui_spin "Backing up /etc" "$SG_LOG_DIR/backup.log" sg_low tar --one-file-system -czf "$f" -C / etc || return
+    chmod 600 -- "$f"
+    ui_ok "Saved $f ($(du -h -- "$f" | cut -f1))"
+    sg_audit "etc backup $f"
+    # retention
+    ls -1t "$SG_BACKUP_DIR"/etc-*.tar.gz 2>/dev/null | tail -n +"$(( SG_BACKUP_KEEP + 1 ))" | while read -r old; do rm -f -- "$old"; done
+    ui_hint "Keeping the newest $SG_BACKUP_KEEP backups. Copy them off-server for real disaster recovery."
+}
+
+fs_list_backups() {
+    ui_section "Backups in $SG_BACKUP_DIR"
+    ls -lh "$SG_BACKUP_DIR" 2>/dev/null | tail -n +2 | sed 's/^/  /'
+}
+
+fs_menu() {
+    while true; do
+        ui_clear; ui_header "Filesystem & Disk" "Usage, cleanup and backups"
+        ui_menu "Filesystem" \
+            "1|Disk & inode usage" "2|Largest directories" "3|Largest files" "4|Recently modified files" \
+            "5|Inspect file/dir (perms, owner, package)" "6|Cleanup assistant" "7|Mounts, block devices, disk errors" \
+            "8|Backup /etc now" "9|List backups"
+        case "$UI_CHOICE" in
+            1) fs_usage ;;
+            2) fs_big_dirs ;;
+            3) fs_big_files ;;
+            4) fs_recent ;;
+            5) fs_inspect ;;
+            6) fs_cleanup ;;
+            7) fs_mounts | ui_page ;;
+            8) fs_backup_etc ;;
+            9) fs_list_backups ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/search.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Search: files, file contents, logs, packages.
+# User input is always passed as data (after -- / -e), never evaluated.
+# ---------------------------------------------------------------------------
+
+src_limit() { head -n "$SG_MAX_RESULTS"; }
+
+src_by_name() {
+    ui_prompt "File name pattern (wildcards ok, e.g. *.conf or nginx*)" || return
+    local pat="$UI_INPUT"; valid_pattern "$pat" || { ui_fail "Invalid pattern"; return; }
+    fs_ask_dir "Search in directory" "/" || return
+    ui_section "Files matching '$pat' in $FS_DIR (max $SG_MAX_RESULTS)"
+    if has_cmd plocate && [[ "$pat" != */* ]] && ui_confirm "Use fast 'locate' index (may be up to a day old)?"; then
+        plocate -i -l "$SG_MAX_RESULTS" -- "$pat" 2>/dev/null | grep -F -- "$FS_DIR" | sed 's/^/  /'
+        return
+    fi
+    sg_low find "$FS_DIR" -xdev -iname "$pat" -printf '%TY-%Tm-%Td\t%s\t%p\n' 2>/dev/null | src_limit |
+        while IFS=$'\t' read -r d s p; do printf '  %s  %8s  %s\n' "$d" "$(human_bytes "$s")" "$p"; done
+}
+
+src_content() {
+    ui_prompt "Text to search for" || return
+    local pat="$UI_INPUT"; valid_pattern "$pat" || { ui_fail "Invalid search text"; return; }
+    fs_ask_dir "Search in directory" "/etc" || return
+    local mode=-F
+    ui_confirm "Treat as regular expression? (default: plain text)" && mode=-E
+    local ci=()
+    ui_confirm "Case-insensitive?" && ci=(-i)
+    ui_section "Files in $FS_DIR containing '$pat'"
+    # skip binaries and files > 10MB to protect a small server
+    sg_low find "$FS_DIR" -xdev -type f -size -10M -print0 2>/dev/null |
+        sg_low xargs -0 -r grep -I -n -s -H --color=never "$mode" "${ci[@]}" -m 3 -e "$pat" -- 2>/dev/null |
+        src_limit | awk -v c="$C_CYAN" -v r="$C_RESET" -F: '{f=$1; l=$2; $1=""; $2=""; t=substr($0,3); printf "  %s%s:%s%s  %s\n", c, f, l, r, substr(t,1,120)}' | ui_page
+}
+
+src_logs() {
+    ui_prompt "Text to search in logs" || return
+    local pat="$UI_INPUT"; valid_pattern "$pat" || { ui_fail "Invalid search text"; return; }
+    ui_menu "Where" "1|System journal (journalctl)" "2|/var/log files (incl. rotated .gz)" "3|Both"
+    local w="$UI_CHOICE"
+    [[ "$w" =~ ^[123]$ ]] || return
+    local since=()
+    if [[ "$w" == 1 || "$w" == 3 ]]; then
+        ui_prompt "Journal since (e.g. today, -2h, 2026-01-01; empty = all)" "-7d"
+        [[ -n "$UI_INPUT" && "$UI_INPUT" =~ ^[A-Za-z0-9:\ +-]+$ ]] && since=(--since "$UI_INPUT")
+    fi
+    {
+    if [[ "$w" == 1 || "$w" == 3 ]] && has_cmd journalctl; then
+        ui_section "Journal"
+        journalctl --no-pager -q -o short-iso "${since[@]}" -g "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | sed 's/^/  /'
+    fi
+    if [[ "$w" == 2 || "$w" == 3 ]]; then
+        ui_section "/var/log"
+        sg_low find /var/log -xdev -type f -readable \( -name '*.log' -o -name '*.log.[0-9]*' -o -name 'syslog*' -o -name 'messages*' -o -name 'auth.log*' -o -name 'kern.log*' \) -print0 2>/dev/null |
+            sg_low xargs -0 -r zgrep -H -F -i -s -- "$pat" 2>/dev/null | tail -n "$SG_MAX_RESULTS" | cut -c1-200 | sed 's/^/  /'
+    fi
+    } | ui_page
+}
+
+src_by_attr() {
+    fs_ask_dir "Search in directory" "/" || return
+    ui_menu "Find files by" "1|Owner (user)" "2|Permission (e.g. 777)" "3|SUID/SGID" "4|Size larger than (MB)" "5|No owner (orphaned)" "6|Executable files"
+    local args=()
+    case "$UI_CHOICE" in
+        1) ui_prompt "Username" || return; valid_username "$UI_INPUT" && id -- "$UI_INPUT" >/dev/null 2>&1 || { ui_fail "No such user"; return; }; args=(-user "$UI_INPUT") ;;
+        2) ui_prompt "Mode (octal)" 777 || return; [[ "$UI_INPUT" =~ ^[0-7]{3,4}$ ]] || { ui_fail "Invalid mode"; return; }; args=(-perm "$UI_INPUT") ;;
+        3) args=( \( -perm -4000 -o -perm -2000 \) ) ;;
+        4) ui_prompt "Size MB" 100 || return; valid_int "$UI_INPUT" || return; args=(-size +"$UI_INPUT"M) ;;
+        5) args=( \( -nouser -o -nogroup \) ) ;;
+        6) args=(-perm /111) ;;
+        *) return ;;
+    esac
+    ui_section "Results (max $SG_MAX_RESULTS)"
+    sg_low find "$FS_DIR" -xdev -type f "${args[@]}" -printf '%m\t%u:%g\t%s\t%p\n' 2>/dev/null | src_limit |
+        while IFS=$'\t' read -r m o s p; do printf '  %4s  %-16s %8s  %s\n' "$m" "$o" "$(human_bytes "$s")" "$p"; done | ui_page
+}
+
+src_package() {
+    ui_menu "Package search" "1|Which package owns a file" "2|Which package provides a command" "3|Files installed by a package"
+    case "$UI_CHOICE" in
+        1) ui_prompt "Full file path" || return; valid_pattern "$UI_INPUT" || return
+           dpkg -S -- "$UI_INPUT" 2>&1 | sed 's/^/  /' ;;
+        2) ui_prompt "Command name" || return; [[ "$UI_INPUT" =~ ^[A-Za-z0-9._+-]+$ ]] || { ui_fail "Invalid"; return; }
+           local p; p=$(command -v -- "$UI_INPUT")
+           if [[ -n "$p" ]]; then ui_kv "Path" "$p"; dpkg -S -- "$(readlink -f -- "$p")" 2>/dev/null | sed 's/^/  /'
+           else ui_info "Not installed."; [[ -x /usr/lib/command-not-found ]] && /usr/lib/command-not-found -- "$UI_INPUT" 2>&1 | sed 's/^/  /'; fi ;;
+        3) ui_prompt "Package name" || return; [[ "$UI_INPUT" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] || { ui_fail "Invalid"; return; }
+           dpkg -L -- "$UI_INPUT" 2>&1 | ui_page ;;
+    esac
+}
+
+src_menu() {
+    while true; do
+        ui_clear; ui_header "Search" "Files, contents, logs and packages"
+        ui_menu "Search" \
+            "1|Find files by name" "2|Search text inside files" "3|Search logs" \
+            "4|Find files by owner/permission/size" "5|Recently modified files" "6|Package & command lookup"
+        case "$UI_CHOICE" in
+            1) src_by_name ;;
+            2) src_content ;;
+            3) src_logs ;;
+            4) src_by_attr ;;
+            5) fs_recent ;;
+            6) src_package ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/logs.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Log viewer: errors, kernel, sudo usage, live tail, journal size.
+# ---------------------------------------------------------------------------
+
+log_errors() {
+    ui_section "Errors since last boot (priority err and above)"
+    if has_cmd journalctl && journalctl -q -n1 >/dev/null 2>&1; then
+        journalctl -b -p err --no-pager -q -o short-iso 2>/dev/null | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+        ui_section "Most frequent error sources"
+        journalctl -b -p err --no-pager -q -o short 2>/dev/null | awk '{s=$5; sub(/\[.*$/,"",s); sub(/:$/,"",s); c[s]++} END{for(k in c) print c[k], k}' | sort -rn | head -n 8 | sed 's/^/  /'
+    elif [[ -r /var/log/syslog ]]; then
+        grep -iE 'error|fail|critical' /var/log/syslog | tail -n 60 | cut -c1-200 | sed 's/^/  /'
+    else
+        ui_info "No accessible system log (try sudo)"
+    fi
+}
+
+log_kernel() {
+    ui_section "Kernel warnings & errors"
+    if has_cmd journalctl && journalctl -k -q -n1 >/dev/null 2>&1; then
+        journalctl -k -b -p warning --no-pager -q -o short-iso 2>/dev/null | tail -n 50 | cut -c1-200 | sed 's/^/  /'
+    else
+        dmesg -T --level=err,warn 2>/dev/null | tail -n 50 | sed 's/^/  /' || ui_info "dmesg restricted (try sudo)"
+    fi
+}
+
+log_sudo() {
+    ui_section "Commands run with sudo (latest 40)"
+    local src=""
+    if [[ -r /var/log/auth.log ]]; then src=$(grep -E 'sudo(\[[0-9]+\])?: ' /var/log/auth.log)
+    elif has_cmd journalctl; then src=$(journalctl -q --no-pager -o short-iso _COMM=sudo 2>/dev/null); fi
+    [[ -z "$src" ]] && { ui_info "Nothing found (or no access)"; return; }
+    { printf 'TIME\tUSER\tRUNAS\tCOMMAND\n'
+      grep 'COMMAND=' <<<"$src" | tail -n 40 | awk '{
+          if ($1 ~ /^[0-9][0-9][0-9][0-9]-/) ts=substr($1,1,10)" "substr($1,12,5); else ts=$1" "$2" "$3;
+          u=$0; sub(/^.*sudo(\[[0-9]+\])?: +/,"",u); sub(/ .*/,"",u);
+          r=$0; sub(/^.*USER=/,"",r); sub(/ .*/,"",r);
+          c=$0; sub(/^.*COMMAND=/,"",c);
+          printf "%s\t%s\t%s\t%s\n", ts, u, r, substr(c,1,70) }'
+    } | ui_table
+    local fails; fails=$(grep -cE 'sudo.*(authentication failure|incorrect password attempts|NOT in sudoers)' <<<"$src")
+    (( fails > 0 )) && ui_warn "Failed sudo attempts: $fails"
+}
+
+log_choose_file() {
+    local -a cands=(/var/log/syslog /var/log/auth.log /var/log/kern.log /var/log/fail2ban.log /var/log/ufw.log
+                    /var/log/nginx/access.log /var/log/nginx/error.log /var/log/apache2/access.log /var/log/apache2/error.log
+                    /var/log/mysql/error.log /var/log/unattended-upgrades/unattended-upgrades.log /var/log/apt/history.log "$SG_LOG_FILE")
+    local items=() f i=1
+    LOG_FILES=()
+    for f in "${cands[@]}"; do [[ -r "$f" ]] && { LOG_FILES+=("$f"); items+=("$i|$f"); i=$((i+1)); }; done
+    items+=("$i|Other file in /var/log ...")
+    ui_menu "Choose log" "${items[@]}"
+    if valid_int "$UI_CHOICE" && (( UI_CHOICE >= 1 && UI_CHOICE <= ${#LOG_FILES[@]} )); then
+        LOG_PICK="${LOG_FILES[UI_CHOICE-1]}"
+    elif [[ "$UI_CHOICE" == "$i" ]]; then
+        ui_prompt "Path (must be under /var/log)" || return 1
+        local real; real=$(readlink -f -- "$UI_INPUT" 2>/dev/null)
+        [[ "$real" == /var/log/* && -f "$real" && -r "$real" ]] || { ui_fail "Not a readable file under /var/log"; return 1; }
+        LOG_PICK="$real"
+    else
+        return 1
+    fi
+}
+
+log_tail() {
+    log_choose_file || return
+    ui_prompt "Highlight word (optional)" ""
+    local hl="$UI_INPUT"
+    ui_info "Following $LOG_PICK - press Ctrl+C to stop"
+    trap 'true' INT
+    if [[ -n "$hl" ]] && valid_pattern "$hl"; then
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null | grep --line-buffered --color=always -i -F -e "$hl" -e ''
+    else
+        tail -n 30 -F -- "$LOG_PICK" 2>/dev/null
+    fi
+    trap - INT
+    echo
+}
+
+log_view() {
+    log_choose_file || return
+    ui_prompt "Number of lines" 200; valid_int "$UI_INPUT" || UI_INPUT=200
+    tail -n "$UI_INPUT" -- "$LOG_PICK" | ui_page
+}
+
+log_journal_space() {
+    ui_section "Log disk usage"
+    has_cmd journalctl && ui_kv "Journal" "$(journalctl --disk-usage 2>/dev/null | sed 's/.*take up //; s/ in the.*//')"
+    ui_kv "/var/log total" "$(du -sh /var/log 2>/dev/null | cut -f1)"
+    { printf 'SIZE\tPATH\n'; du -sh /var/log/* 2>/dev/null | sort -rh | head -n 10; } | ui_table
+    local max; max=$(grep -sE '^\s*SystemMaxUse=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf | tail -n1 | cut -d= -f2)
+    ui_kv "Journal limit" "${max:-default (10% of disk)}"
+    sg_is_root || return
+    if ui_confirm "Set a permanent journal size limit (recommended on small disks)?"; then
+        ui_prompt "Max journal size" "200M"; [[ "$UI_INPUT" =~ ^[0-9]+[MG]$ ]] || { ui_fail "Use e.g. 200M or 1G"; return; }
+        mkdir -p /etc/systemd/journald.conf.d
+        printf '# Managed by srvguard\n[Journal]\nSystemMaxUse=%s\n' "$UI_INPUT" | sg_write_file /etc/systemd/journald.conf.d/50-srvguard.conf 644
+        has_systemd && systemctl restart systemd-journald
+        journalctl --vacuum-size="$UI_INPUT" 2>&1 | tail -n1 | sed 's/^/  /'
+        ui_ok "Journal limited to $UI_INPUT"; sg_audit "journald SystemMaxUse=$UI_INPUT"
+    fi
+}
+
+log_boots() {
+    ui_section "Boot history"
+    has_cmd journalctl && journalctl --list-boots --no-pager 2>/dev/null | tail -n 10 | sed 's/^/  /'
+    ui_section "Reboots & shutdowns"
+    last -x -n 10 reboot shutdown 2>/dev/null | grep -v '^$' | sed 's/^/  /'
+}
+
+log_menu() {
+    while true; do
+        ui_clear; ui_header "Logs" "System, kernel, auth and application logs"
+        ui_menu "Logs" \
+            "1|Errors since boot" "2|Kernel warnings" "3|Sudo command history" "4|View a log file" \
+            "5|Follow a log live (tail -f)" "6|Log disk usage / limit journal" "7|Boot & reboot history" "8|srvguard action log"
+        case "$UI_CHOICE" in
+            1) log_errors | ui_page ;;
+            2) log_kernel | ui_page ;;
+            3) log_sudo | ui_page ;;
+            4) log_view ;;
+            5) log_tail ;;
+            6) log_journal_space ;;
+            7) log_boots ;;
+            8) tail -n 100 -- "$SG_LOG_FILE" 2>/dev/null | ui_page ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== modules/report.sh =====
+# ---------------------------------------------------------------------------
+# srvguard - Reports (plain-text, ANSI-free) and scheduled daily checks.
+# ---------------------------------------------------------------------------
+
+CRON_FILE=/etc/cron.d/srvguard
+
+report_build() {
+    sys_dashboard
+    echo
+    security_audit quick
+    local arc=$?
+    echo
+    if ssh_log_available 2>/dev/null; then ssh_report; fi
+    if has_cmd fail2ban-client && sg_is_root; then echo; f2b_status 2>/dev/null; fi
+    if sg_is_root && [[ -f "$(INTEG_DIR)/baseline.sha256" ]]; then echo; integrity_check; fi
+    echo
+    ui_section "Disk"
+    fs_usage
+    return "$arc"
+}
+
+# report_generate [--quiet]  -> prints path, returns audit status (0/1/2)
+report_generate() {
+    local quiet="${1:-}" f rc
+    f="$SG_REPORT_DIR/report-$(hostname)-$(date +%Y%m%d-%H%M%S).txt"
+    if [[ "$quiet" == "--quiet" ]]; then
+        report_build 2>&1 | ui_strip > "$f"; rc=${PIPESTATUS[0]}
+    else
+        report_build 2>&1 | tee >(ui_strip > "$f"); rc=${PIPESTATUS[0]}
+        sleep 0.3
+    fi
+    chmod 600 -- "$f" 2>/dev/null
+    ls -1t "$SG_REPORT_DIR"/report-*.txt 2>/dev/null | tail -n +"$(( SG_REPORT_KEEP + 1 ))" | while read -r old; do rm -f -- "$old"; done
+    sg_log INFO "report generated $f rc=$rc"
+    if [[ "$quiet" == "--quiet" ]]; then
+        # one-line summary for cron mail / syslog
+        local score; score=$(grep -m1 'Security score' "$f" | grep -oE '[0-9]+%')
+        printf 'srvguard report %s: score %s, %s\n' "$f" "${score:-?}" "$(grep -m1 -E 'passed .* failed' "$f" | xargs)"
+        has_cmd logger && logger -t srvguard -- "daily report: score ${score:-?} file=$f"
+    else
+        ui_ok "Report saved: $f"
+    fi
+    return "$rc"
+}
+
+report_list() {
+    ui_section "Saved reports ($SG_REPORT_DIR)"
+    ls -1t "$SG_REPORT_DIR" 2>/dev/null | head -n 20 | sed 's/^/  /'
+}
+
+report_view() {
+    local files=() f i=1 items=()
+    while IFS= read -r f; do files+=("$f"); items+=("$i|$(basename -- "$f")"); i=$((i+1)); done < <(ls -1t "$SG_REPORT_DIR"/*.txt 2>/dev/null | head -n 15)
+    (( ${#files[@]} )) || { ui_info "No reports yet"; return; }
+    ui_menu "Open report" "${items[@]}"
+    valid_int "$UI_CHOICE" && (( UI_CHOICE >= 1 && UI_CHOICE <= ${#files[@]} )) || return
+    ui_page < "${files[UI_CHOICE-1]}"
+}
+
+report_compare() {
+    local a b
+    mapfile -t _r < <(ls -1t "$SG_REPORT_DIR"/audit-*.txt "$SG_REPORT_DIR"/report-*.txt 2>/dev/null | head -n 2)
+    (( ${#_r[@]} == 2 )) || { ui_info "Need at least two reports"; return; }
+    b="${_r[0]}"; a="${_r[1]}"
+    ui_section "Audit changes: $(basename -- "$a") -> $(basename -- "$b")"
+    diff <(grep -E '^ (\[OK\]|\[!!\]|\[XX\]|✔|⚠|✘) ' "$a") <(grep -E '^ (\[OK\]|\[!!\]|\[XX\]|✔|⚠|✘) ' "$b") |
+        grep -E '^[<>]' | sed -e "s/^</  ${C_RED}-${C_RESET}/" -e "s/^>/  ${C_GREEN}+${C_RESET}/" || ui_ok "No differences"
+}
+
+report_schedule() {
+    sg_need_root || return
+    ui_section "Scheduled daily checks"
+    if [[ -f "$CRON_FILE" ]]; then
+        ui_info "Current schedule:"; grep -v '^#' "$CRON_FILE" | sed 's/^/  /'
+        if ui_confirm "Remove the schedule?"; then rm -f -- "$CRON_FILE"; ui_ok "Removed"; sg_audit "cron schedule removed"; fi
+        return
+    fi
+    local bin; bin=$(command -v srvguard || printf '%s/srvguard' "$SG_HOME")
+    ui_prompt "Daily run time (HH:MM)" "06:15"
+    [[ "$UI_INPUT" =~ ^([01][0-9]|2[0-3]):([0-5][0-9])$ ]] || { ui_fail "Invalid time"; return; }
+    local h="${BASH_REMATCH[1]#0}" m="${BASH_REMATCH[2]#0}"
+    sg_write_file "$CRON_FILE" 644 <<EOF
+# Managed by srvguard: daily report (audit, ssh, fail2ban, integrity, disk)
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+${m:-0} ${h:-0} * * * root nice -n 15 $bin report --quiet >/dev/null 2>&1
+EOF
+    ui_ok "Daily report scheduled at $UI_INPUT (reports in $SG_REPORT_DIR, summary in syslog)"
+    sg_audit "cron schedule created $UI_INPUT"
+}
+
+report_menu() {
+    while true; do
+        ui_clear; ui_header "Reports" "Saved in $SG_REPORT_DIR"
+        ui_menu "Reports" "1|Generate full report now" "2|List reports" "3|View a report" \
+            "4|Compare last two audits" "5|Schedule daily report (cron)"
+        case "$UI_CHOICE" in
+            1) ui_info "Generating report (audit, SSH, fail2ban, integrity, disk)..."; report_generate --quiet; report_list ;;
+            2) report_list ;;
+            3) report_view ;;
+            4) report_compare ;;
+            5) report_schedule ;;
+            0|q|Q) return ;;
+            *) ui_warn "Invalid option" ;;
+        esac
+        ui_pause
+    done
+}
+
+# ===== default config =====
+sg_default_config() {
+    cat <<'__SRVGUARD_CONF__'
+# srvguard configuration (parsed, never executed).
+# Must be owned by root and not group/world-writable, otherwise it is ignored.
+
+# Usage % thresholds for yellow / red indicators
+WARN_PCT=80
+CRIT_PCT=90
+
+# Maximum lines returned by searches and scans
+MAX_RESULTS=200
+
+# Run heavy scans (find, du, hashing, apt) with nice/ionice: 1 = yes
+LOW_PRIORITY=1
+
+# Retention
+REPORT_KEEP=30
+BACKUP_KEEP=7
+
+# Rows shown in SSH log tables
+SSH_ROWS=20
+
+# Minutes to cache the pending-updates count (apt-check is slow on small VMs)
+UPDATE_CACHE_MIN=60
+
+# Paths covered by the file-integrity baseline (space separated)
+INTEGRITY_PATHS=/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh /etc/pam.d /etc/crontab /etc/cron.d /etc/cron.daily /etc/systemd/system /etc/ld.so.preload /root/.ssh /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin
+
+# Colours: auto | always | never      ASCII-only symbols: 0 | 1
+COLOR=auto
+ASCII=0
+__SRVGUARD_CONF__
+}
+# ===== main =====
+
+sg_cleanup() {
+    [[ -n "${SSH_PARSED:-}" ]] && rm -f -- "$SSH_PARSED"
+    sg_unlock 2>/dev/null
+    [[ -t 1 ]] && printf '%s' "${C_RESET:-}"
+}
+trap sg_cleanup EXIT
+trap 'echo; exit 130' INT TERM
+
+sg_banner() {
+    local role
+    if sg_is_root; then role="${C_GREEN}root${C_RESET}"; else role="${C_YELLOW}$(id -un) (read-only mode)${C_RESET}"; fi
+    printf '%s' "$C_CYAN$C_BOLD"
+    cat <<'EOF'
+                                           _
+   ___ _ ____   ____ _ _   _  __ _ _ __ __| |
+  / __| '__\ \ / / _` | | | |/ _` | '__/ _` |
+  \__ \ |   \ V / (_| | |_| | (_| | | | (_| |
+  |___/_|    \_/ \__, |\__,_|\__,_|_|  \__,_|
+                 |___/
+EOF
+    printf '%s' "$C_RESET"
+    printf '  %sServer management & security toolkit  v%s%s   %s %s\n' "$C_GRAY" "$SG_VERSION" "$C_RESET" "$S_DOT" "$role"
+}
+
+sg_main_menu() {
+    while true; do
+        ui_clear
+        sg_banner
+        ui_line
+        sys_quick_strip
+        ui_line
+        ui_menu "Main menu" \
+            "1|Dashboard & live monitor" "2|Security audit & hardening" "3|SSH login analysis" \
+            "4|Fail2ban manager" "5|Updates & packages" "6|Filesystem & disk" \
+            "7|Services (systemd)" "8|Processes" "9|Network & firewall" \
+            "10|Users & access" "11|Logs viewer" "12|Search" "13|Reports & scheduling"
+        case "$UI_CHOICE" in
+            1)  sys_menu_dashboard ;;
+            2)  security_menu ;;
+            3)  ssh_menu ;;
+            4)  f2b_menu ;;
+            5)  upd_menu ;;
+            6)  fs_menu ;;
+            7)  svc_menu ;;
+            8)  sys_menu_processes ;;
+            9)  net_menu ;;
+            10) usr_menu ;;
+            11) log_menu ;;
+            12) src_menu ;;
+            13) report_menu ;;
+            0|q|Q|exit|quit) ui_clear; echo " Bye."; return 0 ;;
+            *) ui_warn "Invalid option"; sleep 0.7 ;;
+        esac
+    done
+}
+
+sg_usage() {
+    cat <<EOF
+${C_BOLD}srvguard${C_RESET} v$SG_VERSION - server management & security toolkit
+
+${C_BOLD}Usage:${C_RESET} srvguard [command] [options]
+
+  ${C_CYAN}(no command)${C_RESET}              Interactive menu
+  ${C_CYAN}status${C_RESET}                    System dashboard (once)
+  ${C_CYAN}monitor${C_RESET} [seconds]         Live monitor (q to quit)
+  ${C_CYAN}audit${C_RESET} [quick|full]        Security audit; exit 0=ok 1=warnings 2=failures
+  ${C_CYAN}ssh${C_RESET} [summary|ok|failed|ips|users|days] [--all]
+                            SSH login analysis (--all includes rotated logs)
+  ${C_CYAN}f2b${C_RESET} [status|banned]       Fail2ban overview
+  ${C_CYAN}unban${C_RESET} <ip>                Unban an IP from all fail2ban jails
+  ${C_CYAN}updates${C_RESET} [list|check]      Pending updates (check = refresh lists first)
+  ${C_CYAN}ports${C_RESET}                     Listening ports
+  ${C_CYAN}disk${C_RESET}                      Disk and inode usage
+  ${C_CYAN}find${C_RESET} <pattern> [dir]      Find files by name
+  ${C_CYAN}grep${C_RESET} <text> [dir]         Search text inside files
+  ${C_CYAN}integrity${C_RESET} [init|check]    File integrity baseline / check
+  ${C_CYAN}report${C_RESET} [--quiet]          Full report saved to $SG_REPORT_DIR
+  ${C_CYAN}install${C_RESET} [--cron]          Install this file to $SG_BIN_PATH (+ daily report)
+  ${C_CYAN}uninstall${C_RESET} [--purge]       Remove srvguard (--purge also removes config/logs)
+  ${C_CYAN}version${C_RESET}                   Show version
+
+  Environment: NO_COLOR=1 (no colours), SG_ASCII=1 (ASCII only), SG_CONFIG=<file>
+  Config file: $SG_CONFIG_FILE
+EOF
+}
+
+# --- Self-install (used by the single-file build) ----------------------------
+SG_BIN_PATH=/usr/local/bin/srvguard
+
+sg_completion() {
+    cat <<'EOF'
+_srvguard() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    case "$prev" in
+        audit)     COMPREPLY=($(compgen -W "quick full" -- "$cur")); return ;;
+        ssh)       COMPREPLY=($(compgen -W "summary ok failed ips users days --all" -- "$cur")); return ;;
+        f2b)       COMPREPLY=($(compgen -W "status banned" -- "$cur")); return ;;
+        updates)   COMPREPLY=($(compgen -W "list check" -- "$cur")); return ;;
+        integrity) COMPREPLY=($(compgen -W "init check" -- "$cur")); return ;;
+        report)    COMPREPLY=($(compgen -W "--quiet" -- "$cur")); return ;;
+        install)   COMPREPLY=($(compgen -W "--cron" -- "$cur")); return ;;
+        uninstall) COMPREPLY=($(compgen -W "--purge" -- "$cur")); return ;;
+    esac
+    (( COMP_CWORD == 1 )) && COMPREPLY=($(compgen -W "status monitor audit ssh f2b unban updates ports disk find grep integrity report install uninstall version help" -- "$cur"))
+}
+complete -F _srvguard srvguard
+EOF
+}
+
+sg_self_install() {
+    sg_need_root || return 1
+    if (( ! SG_BUNDLED )); then
+        ui_info "Source checkout detected: running install.sh"
+        [[ -x "$SG_HOME/../install.sh" ]] || { ui_fail "install.sh not found"; return 1; }
+        "$SG_HOME/../install.sh" "$@"; return
+    fi
+    if [[ "$SG_SELF" != "$SG_BIN_PATH" ]]; then
+        install -m 755 -o root -g root -- "$SG_SELF" "$SG_BIN_PATH" || return 1
+    else
+        chown root:root -- "$SG_BIN_PATH"; chmod 755 -- "$SG_BIN_PATH"
+    fi
+    ui_ok "Installed $SG_BIN_PATH"
+    install -d -m 755 -o root -g root /etc/srvguard
+    if [[ ! -f /etc/srvguard/srvguard.conf ]]; then
+        sg_default_config | sg_write_file /etc/srvguard/srvguard.conf 644
+        ui_ok "Config created: /etc/srvguard/srvguard.conf"
+    else
+        chown root:root /etc/srvguard/srvguard.conf; chmod go-w /etc/srvguard/srvguard.conf
+        ui_ok "Existing config kept: /etc/srvguard/srvguard.conf"
+    fi
+    install -d -m 700 -o root -g root /var/log/srvguard /var/lib/srvguard
+    printf '/var/log/srvguard/*.log {\n    weekly\n    rotate 8\n    compress\n    missingok\n    notifempty\n    create 0600 root root\n}\n' |
+        sg_write_file /etc/logrotate.d/srvguard 644
+    if [[ -d /etc/bash_completion.d ]]; then sg_completion | sg_write_file /etc/bash_completion.d/srvguard 644; fi
+    if [[ " $* " == *" --cron "* ]]; then
+        printf '# Managed by srvguard: daily report\nSHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n15 6 * * * root nice -n 15 %s report --quiet >/dev/null 2>&1\n' "$SG_BIN_PATH" |
+            sg_write_file /etc/cron.d/srvguard 644
+        ui_ok "Daily report scheduled at 06:15"
+    fi
+    local missing=() p
+    for p in fail2ban ufw unattended-upgrades needrestart; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+    done
+    (( ${#missing[@]} )) && ui_info "Recommended (install from the menus or apt): ${missing[*]}"
+    sg_audit "srvguard $SG_VERSION installed to $SG_BIN_PATH"
+    [[ "$SG_SELF" != "$SG_BIN_PATH" ]] && ui_hint "You can now delete the uploaded copy: rm $SG_SELF"
+    ui_ok "Done. Start with: sudo srvguard"
+}
+
+sg_self_uninstall() {
+    sg_need_root || return 1
+    if (( ! SG_BUNDLED )) && [[ -x "$SG_HOME/../install.sh" ]]; then
+        if [[ " $* " == *" --purge "* ]]; then "$SG_HOME/../install.sh" --purge; else "$SG_HOME/../install.sh" --uninstall; fi
+        return
+    fi
+    rm -f -- "$SG_BIN_PATH" /etc/bash_completion.d/srvguard /etc/logrotate.d/srvguard /etc/cron.d/srvguard
+    if [[ " $* " == *" --purge "* ]]; then
+        rm -rf -- /etc/srvguard /var/log/srvguard /var/lib/srvguard
+        ui_ok "srvguard purged (config, logs, reports, baselines removed)"
+    else
+        ui_ok "srvguard removed (kept /etc/srvguard, /var/log/srvguard, /var/lib/srvguard; --purge removes them)"
+    fi
+    ui_info "Hardening files written by srvguard (sshd, sysctl, fail2ban, apt drop-ins) are kept."
+}
+
+sg_cli() {
+    local cmd="$1"; shift
+    case "$cmd" in
+        status)    sys_dashboard ;;
+        monitor)   sys_monitor "${1:-3}" ;;
+        audit)     security_audit "${1:-quick}"; return $? ;;
+        ssh)
+            local sub="${1:-summary}"
+            [[ " $* " == *" --all "* ]] && SSH_SCOPE=all
+            ssh_log_available || return 1
+            ssh_parse
+            case "$sub" in
+                summary) ssh_summary ;;
+                ok)      ssh_successful "${SG_SSH_ROWS}" ;;
+                failed)  ssh_failed "${SG_SSH_ROWS}" ;;
+                ips)     ssh_top_ips 20 ;;
+                users)   ssh_top_users 20 ;;
+                days)    ssh_per_day ;;
+                *)       ui_err "Unknown ssh subcommand: $sub"; return 64 ;;
+            esac ;;
+        f2b)       if [[ "${1:-status}" == banned ]]; then f2b_banned; else f2b_status; fi ;;
+        unban)
+            [[ -n "${1:-}" ]] && valid_ip "$1" || { ui_err "Usage: srvguard unban <ip>"; return 64; }
+            f2b_ready || return 1
+            f2b unban "$1" >/dev/null && ui_ok "Unbanned $1" && sg_audit "fail2ban unban ip=$1 (cli)" ;;
+        updates)
+            [[ "${1:-list}" == check ]] && { upd_refresh || return 1; }
+            upd_list ;;
+        ports)     net_listening ;;
+        disk)      fs_usage ;;
+        find)
+            [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard find <pattern> [dir]"; return 64; }
+            local d; d=$(valid_dir "${2:-/}") || { ui_err "Invalid directory"; return 64; }
+            local res; res=$(sg_low find "$d" -xdev -iname "$1" 2>/dev/null | head -n "$SG_MAX_RESULTS")
+            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+        grep)
+            [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard grep <text> [dir]"; return 64; }
+            local d; d=$(valid_dir "${2:-/etc}") || { ui_err "Invalid directory"; return 64; }
+            local res; res=$(sg_low grep -rIlsF --exclude-dir={proc,sys,dev,run} -e "$1" -- "$d" 2>/dev/null | head -n "$SG_MAX_RESULTS")
+            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+        integrity)
+            case "${1:-check}" in
+                init)  integrity_init ;;
+                check) integrity_check; return $? ;;
+                *)     ui_err "Usage: srvguard integrity [init|check]"; return 64 ;;
+            esac ;;
+        report)    report_generate "${1:-}"; return $? ;;
+        install)   sg_self_install "$@" ;;
+        uninstall) sg_self_uninstall "$@" ;;
+        version|-v|--version) echo "srvguard $SG_VERSION$( (( SG_BUNDLED )) && echo " (single-file build)")" ;;
+        help|-h|--help) sg_usage ;;
+        *) ui_err "Unknown command: $cmd"; sg_usage; return 64 ;;
+    esac
+}
+
+main() {
+    sg_harden_env
+    ui_init
+    sg_load_config
+    ui_init            # config may change colour/ascii settings
+    sg_init_dirs
+    [[ "${1:-}" == "install" ]] && SG_INSTALLING=1   # uploaded copy is not root-owned yet
+    sg_self_check
+    if (( $# == 0 )); then
+        if [[ ! -t 0 ]]; then sg_usage; exit 64; fi
+        sg_log INFO "interactive session started"
+        sg_main_menu
+    else
+        sg_cli "$@"
+    fi
+}
+
+# Allow sourcing for tests without starting the UI.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

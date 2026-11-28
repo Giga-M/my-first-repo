@@ -9,12 +9,15 @@
 set -o nounset -o pipefail
 
 # Resolve install directory (follows the /usr/local/bin symlink).
-SG_HOME="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)"
+SG_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SG_HOME="$(cd -- "$(dirname -- "$SG_SELF")" && pwd -P)"
+SG_BUNDLED=0
 
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
     echo "srvguard requires bash >= 4.4" >&2; exit 1
 fi
 
+# @@SOURCES_BEGIN (build.sh replaces this block with the inlined modules)
 # shellcheck source=lib/ui.sh
 source "$SG_HOME/lib/ui.sh"
 # shellcheck source=lib/core.sh
@@ -24,6 +27,8 @@ for _m in system security sshlog fail2ban updates services network users filesys
     source "$SG_HOME/modules/$_m.sh"
 done
 unset _m
+sg_default_config() { cat -- "$SG_HOME/conf/srvguard.conf"; }
+# @@SOURCES_END
 
 sg_cleanup() {
     [[ -n "${SSH_PARSED:-}" ]] && rm -f -- "$SSH_PARSED"
@@ -102,11 +107,92 @@ ${C_BOLD}Usage:${C_RESET} srvguard [command] [options]
   ${C_CYAN}grep${C_RESET} <text> [dir]         Search text inside files
   ${C_CYAN}integrity${C_RESET} [init|check]    File integrity baseline / check
   ${C_CYAN}report${C_RESET} [--quiet]          Full report saved to $SG_REPORT_DIR
+  ${C_CYAN}install${C_RESET} [--cron]          Install this file to $SG_BIN_PATH (+ daily report)
+  ${C_CYAN}uninstall${C_RESET} [--purge]       Remove srvguard (--purge also removes config/logs)
   ${C_CYAN}version${C_RESET}                   Show version
 
   Environment: NO_COLOR=1 (no colours), SG_ASCII=1 (ASCII only), SG_CONFIG=<file>
   Config file: $SG_CONFIG_FILE
 EOF
+}
+
+# --- Self-install (used by the single-file build) ----------------------------
+SG_BIN_PATH=/usr/local/bin/srvguard
+
+sg_completion() {
+    cat <<'EOF'
+_srvguard() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    case "$prev" in
+        audit)     COMPREPLY=($(compgen -W "quick full" -- "$cur")); return ;;
+        ssh)       COMPREPLY=($(compgen -W "summary ok failed ips users days --all" -- "$cur")); return ;;
+        f2b)       COMPREPLY=($(compgen -W "status banned" -- "$cur")); return ;;
+        updates)   COMPREPLY=($(compgen -W "list check" -- "$cur")); return ;;
+        integrity) COMPREPLY=($(compgen -W "init check" -- "$cur")); return ;;
+        report)    COMPREPLY=($(compgen -W "--quiet" -- "$cur")); return ;;
+        install)   COMPREPLY=($(compgen -W "--cron" -- "$cur")); return ;;
+        uninstall) COMPREPLY=($(compgen -W "--purge" -- "$cur")); return ;;
+    esac
+    (( COMP_CWORD == 1 )) && COMPREPLY=($(compgen -W "status monitor audit ssh f2b unban updates ports disk find grep integrity report install uninstall version help" -- "$cur"))
+}
+complete -F _srvguard srvguard
+EOF
+}
+
+sg_self_install() {
+    sg_need_root || return 1
+    if (( ! SG_BUNDLED )); then
+        ui_info "Source checkout detected: running install.sh"
+        [[ -x "$SG_HOME/../install.sh" ]] || { ui_fail "install.sh not found"; return 1; }
+        "$SG_HOME/../install.sh" "$@"; return
+    fi
+    if [[ "$SG_SELF" != "$SG_BIN_PATH" ]]; then
+        install -m 755 -o root -g root -- "$SG_SELF" "$SG_BIN_PATH" || return 1
+    else
+        chown root:root -- "$SG_BIN_PATH"; chmod 755 -- "$SG_BIN_PATH"
+    fi
+    ui_ok "Installed $SG_BIN_PATH"
+    install -d -m 755 -o root -g root /etc/srvguard
+    if [[ ! -f /etc/srvguard/srvguard.conf ]]; then
+        sg_default_config | sg_write_file /etc/srvguard/srvguard.conf 644
+        ui_ok "Config created: /etc/srvguard/srvguard.conf"
+    else
+        chown root:root /etc/srvguard/srvguard.conf; chmod go-w /etc/srvguard/srvguard.conf
+        ui_ok "Existing config kept: /etc/srvguard/srvguard.conf"
+    fi
+    install -d -m 700 -o root -g root /var/log/srvguard /var/lib/srvguard
+    printf '/var/log/srvguard/*.log {\n    weekly\n    rotate 8\n    compress\n    missingok\n    notifempty\n    create 0600 root root\n}\n' |
+        sg_write_file /etc/logrotate.d/srvguard 644
+    if [[ -d /etc/bash_completion.d ]]; then sg_completion | sg_write_file /etc/bash_completion.d/srvguard 644; fi
+    if [[ " $* " == *" --cron "* ]]; then
+        printf '# Managed by srvguard: daily report\nSHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n15 6 * * * root nice -n 15 %s report --quiet >/dev/null 2>&1\n' "$SG_BIN_PATH" |
+            sg_write_file /etc/cron.d/srvguard 644
+        ui_ok "Daily report scheduled at 06:15"
+    fi
+    local missing=() p
+    for p in fail2ban ufw unattended-upgrades needrestart; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+    done
+    (( ${#missing[@]} )) && ui_info "Recommended (install from the menus or apt): ${missing[*]}"
+    sg_audit "srvguard $SG_VERSION installed to $SG_BIN_PATH"
+    [[ "$SG_SELF" != "$SG_BIN_PATH" ]] && ui_hint "You can now delete the uploaded copy: rm $SG_SELF"
+    ui_ok "Done. Start with: sudo srvguard"
+}
+
+sg_self_uninstall() {
+    sg_need_root || return 1
+    if (( ! SG_BUNDLED )) && [[ -x "$SG_HOME/../install.sh" ]]; then
+        if [[ " $* " == *" --purge "* ]]; then "$SG_HOME/../install.sh" --purge; else "$SG_HOME/../install.sh" --uninstall; fi
+        return
+    fi
+    rm -f -- "$SG_BIN_PATH" /etc/bash_completion.d/srvguard /etc/logrotate.d/srvguard /etc/cron.d/srvguard
+    if [[ " $* " == *" --purge "* ]]; then
+        rm -rf -- /etc/srvguard /var/log/srvguard /var/lib/srvguard
+        ui_ok "srvguard purged (config, logs, reports, baselines removed)"
+    else
+        ui_ok "srvguard removed (kept /etc/srvguard, /var/log/srvguard, /var/lib/srvguard; --purge removes them)"
+    fi
+    ui_info "Hardening files written by srvguard (sshd, sysctl, fail2ban, apt drop-ins) are kept."
 }
 
 sg_cli() {
@@ -156,7 +242,9 @@ sg_cli() {
                 *)     ui_err "Usage: srvguard integrity [init|check]"; return 64 ;;
             esac ;;
         report)    report_generate "${1:-}"; return $? ;;
-        version|-v|--version) echo "srvguard $SG_VERSION" ;;
+        install)   sg_self_install "$@" ;;
+        uninstall) sg_self_uninstall "$@" ;;
+        version|-v|--version) echo "srvguard $SG_VERSION$( (( SG_BUNDLED )) && echo " (single-file build)")" ;;
         help|-h|--help) sg_usage ;;
         *) ui_err "Unknown command: $cmd"; sg_usage; return 64 ;;
     esac
@@ -168,6 +256,7 @@ main() {
     sg_load_config
     ui_init            # config may change colour/ascii settings
     sg_init_dirs
+    [[ "${1:-}" == "install" ]] && SG_INSTALLING=1   # uploaded copy is not root-owned yet
     sg_self_check
     if (( $# == 0 )); then
         if [[ ! -t 0 ]]; then sg_usage; exit 64; fi

@@ -91,17 +91,19 @@ sg_load_config() {
 # --- Self integrity: refuse to run as root from insecure files -------------
 sg_self_check() {
     sg_is_root || return 0
-    local f bad=0 perm owner
+    local f bad=0 perm owner fix="run install.sh to fix"
+    (( ${SG_BUNDLED:-0} )) && fix="run: sudo $SG_SELF install"
     while IFS= read -r -d '' f; do
         owner=$(stat -c %u -- "$f"); perm=$(stat -c %a -- "$f")
         if (( 8#$perm & 8#002 )); then
-            ui_err "SECURITY: $f is world-writable. Refusing to run as root."
+            ui_err "SECURITY: $f is world-writable. Refusing to run as root (fix: chmod go-w $f)."
             bad=2
         elif [[ "$owner" != "0" ]] || (( 8#$perm & 8#020 )); then
-            [[ "${SG_DEV:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable (run install.sh to fix)."
+            [[ "${SG_DEV:-0}" == "1" || "${SG_INSTALLING:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable ($fix)."
             (( bad == 0 )) && bad=1
         fi
-    done < <(find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null)
+    done < <(if (( ${SG_BUNDLED:-0} )); then printf '%s\0' "$SG_SELF"
+             else find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null; fi)
     (( bad == 2 )) && exit 1
     return 0
 }

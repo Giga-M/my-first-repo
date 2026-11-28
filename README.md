@@ -25,7 +25,26 @@ It is pure Bash with no runtime dependencies. It is built for small cloud VMs an
    7) Services (systemd)
 ```
 
-## Install
+## Install: single file (easiest)
+
+`dist/srvguard` is the whole tool in **one file**, with all modules and the default config inlined. Upload it and install it:
+
+```bash
+# on your computer
+scp dist/srvguard user@your-server:~
+# on the server
+sha256sum srvguard          # compare with dist/srvguard.sha256
+sudo bash srvguard install  # add --cron for a daily report
+rm srvguard                 # the uploaded copy is no longer needed
+sudo srvguard
+```
+
+`sudo bash srvguard install` puts it in `/usr/local/bin/srvguard` (root-owned, 755). It also creates `/etc/srvguard/srvguard.conf`, the log and state directories (700), log rotation and bash completion.
+`sudo srvguard uninstall` removes it again (add `--purge` to also delete config, logs and reports).
+
+Rebuild the single file after changing the sources: `./build.sh`. CI fails if `dist/srvguard` is stale.
+
+## Install: from the repository
 
 ```bash
 git clone <this repo> && cd my-first-repo
@@ -106,7 +125,9 @@ The suite covers shellcheck, syntax, validators, **config-injection tests**, the
 ## Project layout
 
 ```
-install.sh                 installer / uninstaller
+install.sh                 installer / uninstaller (repository mode)
+build.sh                   builds the single-file dist/srvguard (+ .sha256)
+dist/srvguard              single-file build: upload this to your server
 srvguard/srvguard          entry point (menu + CLI)
 srvguard/lib/ui.sh         colours, boxes, bars, tables, menus, prompts
 srvguard/lib/core.sh       safe env, config parser, logging, validation, locks
