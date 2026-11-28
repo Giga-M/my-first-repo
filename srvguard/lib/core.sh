@@ -1,0 +1,234 @@
+# shellcheck shell=bash
+# ---------------------------------------------------------------------------
+# srvguard - core: environment hardening, config, logging, validation, locks.
+# ---------------------------------------------------------------------------
+
+SG_VERSION="1.0.0"
+
+# --- Defaults (overridable from /etc/srvguard/srvguard.conf) ---------------
+SG_WARN_PCT=80            # usage % that turns yellow
+SG_CRIT_PCT=90            # usage % that turns red
+SG_MAX_RESULTS=200        # max lines returned by searches/scans
+SG_LOW_PRIORITY=1         # run heavy scans with nice/ionice
+SG_REPORT_KEEP=30         # number of reports to keep
+SG_BACKUP_KEEP=7          # number of /etc backups to keep
+SG_SSH_ROWS=20            # rows shown in ssh log tables
+SG_UPDATE_CACHE_MIN=60    # minutes to cache pending-update counts
+SG_CONFIG_FILE="${SG_CONFIG:-/etc/srvguard/srvguard.conf}"
+SG_INTEGRITY_PATHS="/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh /etc/pam.d /etc/crontab /etc/cron.d /etc/cron.daily /etc/systemd/system /etc/ld.so.preload /root/.ssh /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin"
+
+sg_is_root() { [[ ${EUID:-$(id -u)} -eq 0 ]]; }
+has_cmd()    { command -v "$1" >/dev/null 2>&1; }
+has_systemd(){ [[ -d /run/systemd/system ]] && has_cmd systemctl; }
+
+# --- Hardened runtime ------------------------------------------------------
+sg_harden_env() {
+    # Fixed PATH so a hostile $PATH cannot hijack commands run as root.
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    export LC_NUMERIC=C
+    umask 022   # our own files are created with explicit private modes
+    unset IFS CDPATH ENV BASH_ENV GLOBIGNORE
+    IFS=$' \t\n'
+    # Never run apt / dpkg interactively from inside the tool.
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none
+}
+
+# --- Directories -----------------------------------------------------------
+sg_init_dirs() {
+    if sg_is_root; then
+        SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-/var/log/srvguard}"
+        SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-/var/lib/srvguard}"
+    else
+        local base="${XDG_STATE_HOME:-$HOME/.local/state}/srvguard"
+        SG_LOG_DIR="${SG_LOG_DIR_OVERRIDE:-$base/log}"
+        SG_STATE_DIR="${SG_STATE_DIR_OVERRIDE:-$base}"
+    fi
+    SG_REPORT_DIR="$SG_STATE_DIR/reports"
+    SG_BACKUP_DIR="$SG_STATE_DIR/backups"
+    SG_LOG_FILE="$SG_LOG_DIR/actions.log"
+    SG_LOCK_FILE="$SG_STATE_DIR/srvguard.lock"
+    local d
+    for d in "$SG_STATE_DIR" "$SG_LOG_DIR" "$SG_REPORT_DIR" "$SG_BACKUP_DIR"; do
+        if [[ ! -d "$d" ]]; then mkdir -p -m 700 -- "$d" 2>/dev/null || true; fi
+    done
+}
+
+# --- Safe config loader ----------------------------------------------------
+# The config is *parsed*, never sourced, so it cannot execute code.
+# Only whitelisted keys with validated values are accepted.
+sg_load_config() {
+    local file="$SG_CONFIG_FILE" line key val owner perm
+    [[ -f "$file" && -r "$file" ]] || return 0
+    owner=$(stat -c %u -- "$file" 2>/dev/null) || return 0
+    perm=$(stat -c %a -- "$file" 2>/dev/null) || return 0
+    if [[ "$owner" != "0" && "$owner" != "${EUID}" ]] || (( 8#$perm & 8#022 )); then
+        ui_warn "Ignoring insecure config $file (must be owned by root and not group/world-writable)"
+        return 0
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+        case "$key" in
+            WARN_PCT|CRIT_PCT|MAX_RESULTS|REPORT_KEEP|BACKUP_KEEP|SSH_ROWS|UPDATE_CACHE_MIN)
+                valid_int "$val" && printf -v "SG_$key" '%s' "$val" ;;
+            LOW_PRIORITY)
+                [[ "$val" =~ ^[01]$ ]] && SG_LOW_PRIORITY="$val" ;;
+            INTEGRITY_PATHS)
+                [[ "$val" =~ ^[A-Za-z0-9_./\ -]+$ ]] && SG_INTEGRITY_PATHS="$val" ;;
+            COLOR)
+                [[ "$val" =~ ^(auto|always|never)$ ]] && SG_COLOR="$val" ;;
+            ASCII)
+                [[ "$val" =~ ^[01]$ ]] && SG_ASCII="$val" ;;
+            *) : ;;
+        esac
+    done < "$file"
+}
+
+# --- Self integrity: refuse to run as root from insecure files -------------
+sg_self_check() {
+    sg_is_root || return 0
+    local f bad=0 perm owner
+    while IFS= read -r -d '' f; do
+        owner=$(stat -c %u -- "$f"); perm=$(stat -c %a -- "$f")
+        if (( 8#$perm & 8#002 )); then
+            ui_err "SECURITY: $f is world-writable. Refusing to run as root."
+            bad=2
+        elif [[ "$owner" != "0" ]] || (( 8#$perm & 8#020 )); then
+            [[ "${SG_DEV:-0}" == "1" ]] || ui_warn "$f is not root-owned or is group-writable (run install.sh to fix)."
+            (( bad == 0 )) && bad=1
+        fi
+    done < <(find "$SG_HOME" -maxdepth 2 \( -type f -o -type d \) -print0 2>/dev/null)
+    (( bad == 2 )) && exit 1
+    return 0
+}
+
+# --- Logging ---------------------------------------------------------------
+sg_actor() { printf '%s' "${SUDO_USER:-${USER:-$(id -un)}}"; }
+
+sg_log() {
+    local level="$1"; shift
+    local msg="$*"
+    msg="${msg//$'\n'/ }"
+    printf '%s [%s] user=%s %s\n' "$(date '+%F %T')" "$level" "$(sg_actor)" "$msg" \
+        >> "$SG_LOG_FILE" 2>/dev/null || true
+}
+
+# Audit-trail for state-changing actions: local log + syslog (auth facility).
+sg_audit() {
+    sg_log ACTION "$*"
+    has_cmd logger && logger -t srvguard -p authpriv.notice -- "user=$(sg_actor) $*" 2>/dev/null || true
+}
+
+# --- Privilege helpers -----------------------------------------------------
+sg_need_root() {
+    if ! sg_is_root; then
+        ui_fail "This action needs root privileges. Re-run with: sudo srvguard"
+        return 1
+    fi
+}
+
+sg_need_cmd() {
+    local c
+    for c in "$@"; do
+        if ! has_cmd "$c"; then ui_fail "Required command '$c' is not installed."; return 1; fi
+    done
+}
+
+# Run heavy commands with low CPU and IO priority (protects small servers).
+sg_low() {
+    if [[ "$SG_LOW_PRIORITY" == "1" ]]; then
+        if has_cmd ionice; then nice -n 15 ionice -c3 "$@"; else nice -n 15 "$@"; fi
+    else
+        "$@"
+    fi
+}
+
+# Exclusive lock for state-changing operations (apt, configs ...).
+sg_lock() {
+    exec {SG_LOCK_FD}>>"$SG_LOCK_FILE" || return 1
+    if ! flock -n "$SG_LOCK_FD"; then
+        ui_fail "Another srvguard operation is running (lock: $SG_LOCK_FILE)."
+        return 1
+    fi
+}
+sg_unlock() { [[ -n "${SG_LOCK_FD:-}" ]] && { flock -u "$SG_LOCK_FD"; exec {SG_LOCK_FD}>&-; SG_LOCK_FD=''; }; return 0; }
+
+# Backup a file before modifying it. Prints the backup path.
+sg_backup_file() {
+    local f="$1" dest
+    [[ -e "$f" ]] || return 0
+    dest="$SG_BACKUP_DIR/$(basename -- "$f").$(date +%Y%m%d-%H%M%S).bak"
+    cp -a -- "$f" "$dest" && printf '%s' "$dest"
+}
+
+# Atomically write stdin to a root-owned file with the given mode.
+sg_write_file() {
+    local f="$1" mode="${2:-644}" tmp
+    tmp=$(mktemp "$(dirname -- "$f")/.srvguard.XXXXXX") || return 1
+    cat > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod "$mode" -- "$tmp" && chown root:root -- "$tmp" 2>/dev/null
+    mv -f -- "$tmp" "$f"
+}
+
+# --- Validation ------------------------------------------------------------
+valid_int()  { [[ "$1" =~ ^[0-9]{1,9}$ ]]; }
+valid_port() { valid_int "$1" && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_ipv4() {
+    local ip="$1" o
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+}
+valid_ipv6() { [[ "$1" == *:* && "$1" =~ ^[0-9A-Fa-f:.]{2,45}$ && "$1" != *:::* ]]; }
+valid_ip()   { valid_ipv4 "$1" || valid_ipv6 "$1"; }
+valid_cidr() {
+    local ip="${1%/*}" m="${1#*/}"
+    [[ "$1" == */* ]] || { valid_ip "$1"; return; }
+    valid_int "$m" || return 1
+    if valid_ipv4 "$ip"; then (( 10#$m <= 32 )); else valid_ipv6 "$ip" && (( 10#$m <= 128 )); fi
+}
+valid_unit()     { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$ ]]; }
+valid_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+valid_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$ && "$1" != *..* ]] || valid_ip "$1"; }
+valid_pattern()  { [[ -n "$1" && ${#1} -le 256 && "$1" != *$'\n'* ]]; }
+valid_jail()     { [[ "$1" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; }
+
+# Validate a directory path supplied by the user; prints canonical path.
+valid_dir() {
+    local p="$1" real
+    [[ -n "$p" && "$p" != *$'\n'* ]] || return 1
+    real=$(readlink -f -- "$p" 2>/dev/null) || return 1
+    [[ -d "$real" ]] || return 1
+    case "$real" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) return 1 ;; esac
+    printf '%s' "$real"
+}
+
+# --- Formatting ------------------------------------------------------------
+human_bytes() {
+    if has_cmd numfmt; then numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1"
+    else echo "$1"; fi
+}
+
+# The IP of the SSH client running this session (used for anti-lockout).
+sg_my_ip() {
+    local c="${SSH_CLIENT:-${SSH_CONNECTION:-}}"
+    [[ -z "$c" ]] && c=$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')
+    c="${c%% *}"
+    valid_ip "$c" && printf '%s' "$c"
+}
+
+# SSH ports sshd is listening on (effective config).
+sg_ssh_ports() {
+    local ports=''
+    if sg_is_root && has_cmd sshd; then
+        ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -un | tr '\n' ' ')
+    fi
+    if [[ -z "$ports" && -n "${SSH_CONNECTION:-}" ]]; then
+        ports=$(awk '{print $4}' <<<"$SSH_CONNECTION")
+    fi
+    [[ -z "$ports" ]] && ports=22
+    printf '%s' "${ports% }"
+}

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+#  srvguard - lightweight server management, security & monitoring toolkit
+#  for Ubuntu servers.  Pure Bash, no runtime dependencies.
+#
+#  Interactive:      sudo srvguard
+#  Non-interactive:  srvguard <command> [args]   (see: srvguard help)
+# ---------------------------------------------------------------------------
+set -o nounset -o pipefail
+
+# Resolve install directory (follows the /usr/local/bin symlink).
+SG_HOME="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)"
+
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "srvguard requires bash >= 4.4" >&2; exit 1
+fi
+
+# shellcheck source=lib/ui.sh
+source "$SG_HOME/lib/ui.sh"
+# shellcheck source=lib/core.sh
+source "$SG_HOME/lib/core.sh"
+for _m in system security sshlog fail2ban updates services network users filesystem search logs report; do
+    # shellcheck source=/dev/null
+    source "$SG_HOME/modules/$_m.sh"
+done
+unset _m
+
+sg_cleanup() {
+    [[ -n "${SSH_PARSED:-}" ]] && rm -f -- "$SSH_PARSED"
+    sg_unlock 2>/dev/null
+    [[ -t 1 ]] && printf '%s' "${C_RESET:-}"
+}
+trap sg_cleanup EXIT
+trap 'echo; exit 130' INT TERM
+
+sg_banner() {
+    local role
+    if sg_is_root; then role="${C_GREEN}root${C_RESET}"; else role="${C_YELLOW}$(id -un) (read-only mode)${C_RESET}"; fi
+    printf '%s' "$C_CYAN$C_BOLD"
+    cat <<'EOF'
+                                           _
+   ___ _ ____   ____ _ _   _  __ _ _ __ __| |
+  / __| '__\ \ / / _` | | | |/ _` | '__/ _` |
+  \__ \ |   \ V / (_| | |_| | (_| | | | (_| |
+  |___/_|    \_/ \__, |\__,_|\__,_|_|  \__,_|
+                 |___/
+EOF
+    printf '%s' "$C_RESET"
+    printf '  %sServer management & security toolkit  v%s%s   %s %s\n' "$C_GRAY" "$SG_VERSION" "$C_RESET" "$S_DOT" "$role"
+}
+
+sg_main_menu() {
+    while true; do
+        ui_clear
+        sg_banner
+        ui_line
+        sys_quick_strip
+        ui_line
+        ui_menu "Main menu" \
+            "1|Dashboard & live monitor" "2|Security audit & hardening" "3|SSH login analysis" \
+            "4|Fail2ban manager" "5|Updates & packages" "6|Filesystem & disk" \
+            "7|Services (systemd)" "8|Processes" "9|Network & firewall" \
+            "10|Users & access" "11|Logs viewer" "12|Search" "13|Reports & scheduling"
+        case "$UI_CHOICE" in
+            1)  sys_menu_dashboard ;;
+            2)  security_menu ;;
+            3)  ssh_menu ;;
+            4)  f2b_menu ;;
+            5)  upd_menu ;;
+            6)  fs_menu ;;
+            7)  svc_menu ;;
+            8)  sys_menu_processes ;;
+            9)  net_menu ;;
+            10) usr_menu ;;
+            11) log_menu ;;
+            12) src_menu ;;
+            13) report_menu ;;
+            0|q|Q|exit|quit) ui_clear; echo " Bye."; return 0 ;;
+            *) ui_warn "Invalid option"; sleep 0.7 ;;
+        esac
+    done
+}
+
+sg_usage() {
+    cat <<EOF
+${C_BOLD}srvguard${C_RESET} v$SG_VERSION - server management & security toolkit
+
+${C_BOLD}Usage:${C_RESET} srvguard [command] [options]
+
+  ${C_CYAN}(no command)${C_RESET}              Interactive menu
+  ${C_CYAN}status${C_RESET}                    System dashboard (once)
+  ${C_CYAN}monitor${C_RESET} [seconds]         Live monitor (q to quit)
+  ${C_CYAN}audit${C_RESET} [quick|full]        Security audit; exit 0=ok 1=warnings 2=failures
+  ${C_CYAN}ssh${C_RESET} [summary|ok|failed|ips|users|days] [--all]
+                            SSH login analysis (--all includes rotated logs)
+  ${C_CYAN}f2b${C_RESET} [status|banned]       Fail2ban overview
+  ${C_CYAN}unban${C_RESET} <ip>                Unban an IP from all fail2ban jails
+  ${C_CYAN}updates${C_RESET} [list|check]      Pending updates (check = refresh lists first)
+  ${C_CYAN}ports${C_RESET}                     Listening ports
+  ${C_CYAN}disk${C_RESET}                      Disk and inode usage
+  ${C_CYAN}find${C_RESET} <pattern> [dir]      Find files by name
+  ${C_CYAN}grep${C_RESET} <text> [dir]         Search text inside files
+  ${C_CYAN}integrity${C_RESET} [init|check]    File integrity baseline / check
+  ${C_CYAN}report${C_RESET} [--quiet]          Full report saved to $SG_REPORT_DIR
+  ${C_CYAN}version${C_RESET}                   Show version
+
+  Environment: NO_COLOR=1 (no colours), SG_ASCII=1 (ASCII only), SG_CONFIG=<file>
+  Config file: $SG_CONFIG_FILE
+EOF
+}
+
+sg_cli() {
+    local cmd="$1"; shift
+    case "$cmd" in
+        status)    sys_dashboard ;;
+        monitor)   sys_monitor "${1:-3}" ;;
+        audit)     security_audit "${1:-quick}"; return $? ;;
+        ssh)
+            local sub="${1:-summary}"
+            [[ " $* " == *" --all "* ]] && SSH_SCOPE=all
+            ssh_log_available || return 1
+            ssh_parse
+            case "$sub" in
+                summary) ssh_summary ;;
+                ok)      ssh_successful "${SG_SSH_ROWS}" ;;
+                failed)  ssh_failed "${SG_SSH_ROWS}" ;;
+                ips)     ssh_top_ips 20 ;;
+                users)   ssh_top_users 20 ;;
+                days)    ssh_per_day ;;
+                *)       ui_err "Unknown ssh subcommand: $sub"; return 64 ;;
+            esac ;;
+        f2b)       if [[ "${1:-status}" == banned ]]; then f2b_banned; else f2b_status; fi ;;
+        unban)
+            [[ -n "${1:-}" ]] && valid_ip "$1" || { ui_err "Usage: srvguard unban <ip>"; return 64; }
+            f2b_ready || return 1
+            f2b unban "$1" >/dev/null && ui_ok "Unbanned $1" && sg_audit "fail2ban unban ip=$1 (cli)" ;;
+        updates)
+            [[ "${1:-list}" == check ]] && { upd_refresh || return 1; }
+            upd_list ;;
+        ports)     net_listening ;;
+        disk)      fs_usage ;;
+        find)
+            [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard find <pattern> [dir]"; return 64; }
+            local d; d=$(valid_dir "${2:-/}") || { ui_err "Invalid directory"; return 64; }
+            local res; res=$(sg_low find "$d" -xdev -iname "$1" 2>/dev/null | head -n "$SG_MAX_RESULTS")
+            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+        grep)
+            [[ -n "${1:-}" ]] && valid_pattern "$1" || { ui_err "Usage: srvguard grep <text> [dir]"; return 64; }
+            local d; d=$(valid_dir "${2:-/etc}") || { ui_err "Invalid directory"; return 64; }
+            local res; res=$(sg_low grep -rIlsF --exclude-dir={proc,sys,dev,run} -e "$1" -- "$d" 2>/dev/null | head -n "$SG_MAX_RESULTS")
+            [[ -n "$res" ]] && printf '%s\n' "$res" ;;
+        integrity)
+            case "${1:-check}" in
+                init)  integrity_init ;;
+                check) integrity_check; return $? ;;
+                *)     ui_err "Usage: srvguard integrity [init|check]"; return 64 ;;
+            esac ;;
+        report)    report_generate "${1:-}"; return $? ;;
+        version|-v|--version) echo "srvguard $SG_VERSION" ;;
+        help|-h|--help) sg_usage ;;
+        *) ui_err "Unknown command: $cmd"; sg_usage; return 64 ;;
+    esac
+}
+
+main() {
+    sg_harden_env
+    ui_init
+    sg_load_config
+    ui_init            # config may change colour/ascii settings
+    sg_init_dirs
+    sg_self_check
+    if (( $# == 0 )); then
+        if [[ ! -t 0 ]]; then sg_usage; exit 64; fi
+        sg_log INFO "interactive session started"
+        sg_main_menu
+    else
+        sg_cli "$@"
+    fi
+}
+
+# Allow sourcing for tests without starting the UI.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
